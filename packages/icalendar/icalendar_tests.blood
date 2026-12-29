@@ -1,0 +1,103 @@
+namespace icalendar.tests
+
+priv fn read(src: [u8]) -> icalendar.Calendar {
+    let .Ok(cal) = try icalendar.parse(src) else {
+        assert false
+        return icalendar.Calendar { properties: [], components: [] }
+    }
+    cal
+}
+
+priv fn refused(src: [u8]) -> u64 {
+    match try icalendar.parse(src) {
+        .Ok(_) => 0
+        .Err(e) => e.line
+    }
+}
+
+test "events keep repeated properties, quoted parameters and child components" {
+    let cal = read("\u{feff}begin:vcalendar\nVERSION:2.0\nBEGIN:VEVENT\nattendee;cn=\"A, B; C:D\";MEMBER=\"mailto:a\",\"mailto:b\":mailto:a\nATTENDEE:mailto:b\nBEGIN:VALARM\nACTION:DISPLAY\nEND:valarm\nEND:VEVENT\nBEGIN:VTODO\nSUMMARY:todo\nEND:VTODO\nBEGIN:VEVENT\nX-NOTE:\nEND:VEVENT\nEND:VCALENDAR")
+    let events = icalendar.events(cal)
+    assert cal.properties[0].value == "2.0"
+    assert cal.components.len() == 3 && events.len() == 2
+    assert events[0].properties.len() == 2 && events[0].children[0].name == "VALARM"
+    let .Some(a) = events[0].get("Attendee") else { assert false; return }
+    assert a.parameter("cn") == .Some("A, B; C:D") && a.parameter("X") == .None
+    assert a.params[1].values == ["mailto:a", "mailto:b"]
+    assert a.value == "mailto:a" && events[0].properties[1].value == "mailto:b"
+    assert events[1].properties[0].name == "X-NOTE" && events[1].properties[0].value == ""
+}
+
+test "unfold bytes before validating UTF-8 and remove only one space or tab" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:caf")
+    src.push_byte(195)
+    src.push_str("\r\n\t")
+    src.push_byte(169)
+    src.push_str("\n  room\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    let cal = read(src.view_of())
+    assert cal.components[0].properties[0].value == "café room"
+    src.clear()
+    src.push_str("BEGIN:VCALENDAR\nSUMMARY:")
+    src.push_byte(255)
+    src.push_str("\nEND:VCALENDAR")
+    assert refused(src.view_of()) == 2
+}
+
+test "TEXT escapes are distinct from raw values" {
+    let text = "a,b;c:d\\n\n雪"
+    let value = icalendar.escape(text)
+    assert value == "a\\,b\\;c:d\\\\n\\n雪"
+    assert icalendar.escape("a\r\nb\rc") == "a\\nb\\nc"
+    let p = icalendar.Property { name: "SUMMARY", params: [], value }
+    assert (p.text() ?? "") == text
+    p.value = "a\\Nb"
+    assert (p.text() ?? "") == "a\nb"
+    p.value = icalendar.escape("a\\;b\\,c")
+    assert (p.text() ?? "") == "a\\;b\\,c"
+    p.value = "\\é"
+    assert (try p.text()) is .Err(_)
+    p.value = "x\\"
+    assert (try p.text()) is .Err(_)
+}
+
+priv fn date_field(spec: str) -> icalendar.Property {
+    let cal = read("BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART$spec\nEND:VEVENT\nEND:VCALENDAR")
+    cal.components[0].properties[0].clone()
+}
+
+test "date, floating, UTC and named local times stay distinct" {
+    let .Ok(.Date(d)) = try date_field(";VALUE=date:20240229").date_time() else { assert false; return }
+    assert std.time.format_date(d) == "2024-02-29"
+    let .Ok(.Floating(_, local)) = try date_field(":20240501T091500").date_time() else { assert false; return }
+    assert local == "091500"
+    let .Ok(.Utc(_, utc)) = try date_field(":20161231T235960Z").date_time() else { assert false; return }
+    assert utc == "235960"
+    let .Ok(.Zoned(_, clock, zone)) = try date_field(";TZID=Europe/Sofia:20240501T091500").date_time() else { assert false; return }
+    assert zone == "Europe/Sofia" && clock == local
+}
+
+test "reject invalid dates, clocks and conflicting zones when asked to decode them" {
+    let invalid = [";VALUE=DATE:20230229", ";VALUE=DATE:é2024010", ":20240101", ":20240101T240000", ":20240101T235961Z", ":20240101T123456X", ";TZID=UTC:20240101T000000Z", ";TZID=X;VALUE=DATE:20240101", ":20240101T11雪0Z"]
+    for spec in invalid { assert (try date_field(spec).date_time()) is .Err(_) }
+}
+
+test "malformed input returns an error at the first physical line" {
+    assert refused("") == 1
+    assert refused(" BEGIN:VCALENDAR\n") == 1
+    assert refused("BEGIN:VEVENT\nEND:VEVENT") == 1
+    assert refused("BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VCALENDAR") == 3
+    assert refused("BEGIN:VCALENDAR\nEND:VCALENDAR\nEXTRA:1") == 3
+    assert refused("BEGIN:VCALENDAR\nBEGIN:VCALENDAR\n") == 2
+    assert refused("BEGIN:VCALENDAR\nBEGIN:VEVENT\nBEGIN:VEVENT\n") == 3
+    assert refused("BEGIN:VCALENDAR\nEND;X=Y:VCALENDAR\n") == 2
+    assert refused("BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VEVENT\nLATE:1\nEND:VCALENDAR") == 4
+    assert refused("BEGIN:VCALENDAR\nX:abc\n def\nBAD\n") == 4
+    assert refused("BEGIN:VCALENDAR\nX;A=\"foo\n bar:baz\nEND:VCALENDAR") == 2
+    assert refused("BEGIN:VCALENDAR\nX;A=\"foo\"bar:baz\nEND:VCALENDAR") == 2
+    assert refused("BEGIN:VCALENDAR\nX;:bad\nEND:VCALENDAR") == 2
+    assert refused("BEGIN:VCALENDAR\nX;A=") == 2
+    assert refused("BEGIN:VCALENDAR\nÉ:1\nEND:VCALENDAR") == 2
+    assert refused("BEGIN:VCALENDAR\nX:a\rb\nEND:VCALENDAR") == 2
+    assert refused("BEGIN:VCALENDAR\nX:abc\n") == 3
+}

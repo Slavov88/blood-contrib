@@ -1,0 +1,103 @@
+namespace shellwords.tests
+
+priv fn ok_split(src: str) -> Vec<str> {
+    let .Ok(words) = try shellwords.split(src) else { assert false; return [] }
+    words
+}
+
+priv fn ok_split_comments(src: str) -> Vec<str> {
+    let .Ok(words) = try shellwords.split_with_comments(src) else { assert false; return [] }
+    words
+}
+
+priv fn err_split(src: str) -> str {
+    match try shellwords.split(src) {
+        .Ok(_) => "ok"
+        .Err(e) => "${e.at}: ${e.reason}"
+    }
+}
+
+test "basic splitting and whitespace" {
+    assert ok_split("cp 'my file' /tmp") == ["cp", "my file", "/tmp"]
+    assert ok_split("  alpha\tbeta\r\ngamma  ") == ["alpha", "beta", "gamma"]
+    assert ok_split("EDITOR=\"code --wait\"") == ["EDITOR=code --wait"]
+    assert ok_split("a\u{000b}b\u{000c}c") == ["a\u{000b}b\u{000c}c"]
+    assert ok_split("a\u{00a0}b") == ["a\u{00a0}b"]
+}
+
+test "empty input and empty quoted words" {
+    assert ok_split("") == []
+    assert ok_split("   \t\r\n  ") == []
+    assert ok_split_comments("") == []
+    assert ok_split_comments("# just a comment") == []
+    assert ok_split("\"\"") == [""]
+    assert ok_split("''") == [""]
+    assert ok_split("a\"\"b") == ["ab"]
+    assert ok_split("a''b") == ["ab"]
+    assert ok_split("\"\" ''") == ["", ""]
+    assert ok_split("''\"\"") == [""]
+}
+
+test "single quotes, double quotes and backslash escapes" {
+    assert ok_split("a'b c'd\"e f\"g") == ["ab cde fg"]
+    assert ok_split("a\\ b a\\nb a\\\"b a\\'b a\\\\b a\\$$b a\\`b") == ["a b", "anb", "a\"b", "a'b", "a\\b", "a$$b", "a`b"]
+    assert ok_split("a\\\nb") == ["a\nb"]
+    assert ok_split("a\\\r\nb") == ["a\r", "b"]
+    assert ok_split("\"a\\\"b\" \"a\\\\b\" \"a\\$$b\" \"a\\`b\" \"a\\nb\" \"a\\\nb\"") == ["a\"b", "a\\b", "a\\$$b", "a\\`b", "a\\nb", "a\\\nb"]
+    assert ok_split("'a\\' 'a\\\\b' 'a\\\"b' 'a\\nb'") == ["a\\", "a\\\\b", "a\\\"b", "a\\nb"]
+}
+
+test "comments mode and hash characters" {
+    assert ok_split("a#b #c '#' \"#\" \\#") == ["a#b", "#c", "#", "#", "#"]
+    assert ok_split_comments("a#b") == ["a"]
+    assert ok_split_comments("a #b") == ["a"]
+    assert ok_split_comments("a\t#b\nc") == ["a", "c"]
+    assert ok_split_comments("# line1\nfoo # line2\nbar") == ["foo", "bar"]
+    assert ok_split_comments("'#' \"#\" \\# a\\#b a\"#\"b a'#'b") == ["#", "#", "#", "a#b", "a#b", "a#b"]
+    assert ok_split_comments("foo\"\"#bar") == ["foo"]
+    assert ok_split_comments("\"\"#bar") == [""]
+    assert ok_split_comments("''#bar") == [""]
+}
+
+test "unicode and multi-byte text" {
+    assert ok_split("café 'naïve résumé' \"日本語\"") == ["café", "naïve résumé", "日本語"]
+    assert ok_split("héllo\\ wörld") == ["héllo wörld"]
+    assert ok_split("🚀 'a🎉b'") == ["🚀", "a🎉b"]
+    assert err_split("café 'open") == "5: unclosed single quote"
+}
+
+test "broken input returns errors without trapping" {
+    assert err_split("'unclosed") == "0: unclosed single quote"
+    assert err_split("\"unclosed") == "0: unclosed double quote"
+    assert err_split("abc\\") == "3: no character after backslash"
+    assert err_split("\"abc\\") == "4: no character after backslash"
+    assert err_split("'") == "0: unclosed single quote"
+    assert err_split("\"") == "0: unclosed double quote"
+    assert err_split("\\") == "0: no character after backslash"
+    assert err_split("\"\\\"") == "0: unclosed double quote"
+    assert err_split("ok 'bad") == "3: unclosed single quote"
+    assert err_split("ok \"bad") == "3: unclosed double quote"
+    assert (try shellwords.split_with_comments("ok 'bad # not comment")) is .Err(_)
+    assert (try shellwords.split_with_comments("# comment\n\"bad")) is .Err(_)
+}
+
+test "quote and join roundtrip" {
+    assert shellwords.quote("") == "''"
+    assert shellwords.quote("plain_01-./@%+:,=") == "plain_01-./@%+:,="
+    assert shellwords.quote("a b") == "'a b'"
+    assert shellwords.quote("it's") == "'it'\"'\"'s'"
+    assert shellwords.quote("'''") == "''\"'\"''\"'\"''\"'\"''"
+    assert shellwords.quote("a$$b`c\\d\"e\nf") == "'a$$b`c\\d\"e\nf'"
+    assert shellwords.quote("café") == "'café'"
+    assert shellwords.quote("日本語") == "'日本語'"
+    assert shellwords.quote("a#b") == "'a#b'"
+
+    let empty_words: Vec<str> = []
+    assert shellwords.join(empty_words) == ""
+    assert shellwords.join(["one"]) == "one"
+    let words: Vec<str> = ["cp", "my file", "it's", "", "café", "#hash", "a\"b\\c\nd", "a$$b"]
+    let cmd = shellwords.join(words)
+    assert cmd == "cp 'my file' 'it'\"'\"'s' '' 'café' '#hash' 'a\"b\\c\nd' 'a$$b'"
+    assert ok_split(cmd) == words
+    assert ok_split_comments(cmd) == words
+}

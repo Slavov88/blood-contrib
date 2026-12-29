@@ -1,0 +1,5 @@
+/// Splits POSIX shell command lines into words and quotes words for shell commands.
+Package {
+    name: "shellwords"
+    caps: []
+}

@@ -1,0 +1,70 @@
+namespace icalendar
+
+/// The first physical line of the offending content line, or 0 outside the parser.
+pub struct Error { pub line: u64, pub reason: str }
+
+/// One parameter, with surrounding quotes removed from each value.
+@derive(Eq, Show)
+pub struct Parameter { pub name: str, pub values: Vec<str> }
+
+/// The value is still in iCalendar syntax. Only TEXT fields use backslash escapes.
+@derive(Eq, Show)
+pub struct Property { pub name: str, pub params: Vec<Parameter>, pub value: str }
+
+/// A VEVENT, VTIMEZONE, VALARM or other component, in file order.
+pub struct Component { pub name: str, pub properties: Vec<Property>, pub children: Vec<Component> }
+
+/// One VCALENDAR. Calendar properties precede its components.
+pub struct Calendar { pub properties: Vec<Property>, pub components: Vec<Component> }
+
+/// The top-level VEVENTs in file order. Each is a copy, not a view into the calendar.
+pub fn events(calendar: Calendar) -> Vec<Component> {
+    let out: Vec<Component> = []
+    for c in calendar.components {
+        if std.text.eq_ignore_ascii_case(c.name, "VEVENT") { out.push(c.clone()) }
+    }
+    out
+}
+
+/// First property with this name. For repeated properties, iterate over `properties`.
+pub fn Component.get(c: Component, name: str) -> Option<Property> {
+    for p in c.properties {
+        if std.text.eq_ignore_ascii_case(p.name, name) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// First value of the named parameter. All values are available in `params`.
+pub fn Property.parameter(p: Property, name: str) -> Option<str> {
+    for param in p.params {
+        if std.text.eq_ignore_ascii_case(param.name, name) && param.values.len() > 0 {
+            return .Some(param.values[0].clone())
+        }
+    }
+    .None
+}
+
+/// Encodes one TEXT value (for example a SUMMARY), not a list, URI or recurrence rule.
+pub fn escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+        .replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+}
+
+/// Decodes the backslash escapes in one TEXT value.
+pub fn Property.text(p: Property) -> str fails { Error } {
+    let out = ""
+    let start: u64 = 0
+    let n = p.value.len()
+    while start < n {
+        let at = p.value.find_from("\\", start) ?? n
+        out.push(p.value[start..at])
+        if at == n { break }
+        if at + 1 == n { fail Error { line: 0, reason: "trailing backslash in TEXT" } }
+        let b = p.value.byte(at + 1)
+        if b == 'n' || b == 'N' { out.push("\n") } else if b == '\\' || b == ',' || b == ';' {
+            out.push(p.value[at + 1..at + 2])
+        } else { fail Error { line: 0, reason: "unknown escape in TEXT" } }
+        start = at + 2
+    }
+    out
+}

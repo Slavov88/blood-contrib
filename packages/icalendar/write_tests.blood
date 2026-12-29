@@ -1,0 +1,66 @@
+namespace icalendar.tests
+
+test "write normalizes names, quotes and line endings without changing property values" {
+    let cal = read("begin:vcalendar\nversion:2.0\nBEGIN:VEVENT\nX-TEAM;cn=\"A:B\",C,\"D,E;F\":a:b,c\nRRULE:FREQ=DAILY;COUNT=3\nBEGIN:VALARM\nDESCRIPTION:line\\nnext\nEND:VALARM\nend:vevent\nend:vcalendar")
+    let text = icalendar.write(cal) ?? ""
+    assert text == "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nX-TEAM;CN=\"A:B\",C,\"D,E;F\":a:b,c\r\nRRULE:FREQ=DAILY;COUNT=3\r\nBEGIN:VALARM\r\nDESCRIPTION:line\\nnext\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    assert (icalendar.write(read(text)) ?? "") == text
+}
+
+test "keep quotes on DIR and MEMBER even when values contain no punctuation" {
+    let cal = read("BEGIN:VCALENDAR\nBEGIN:VEVENT\nATTENDEE;DIR=\"people\";MEMBER=\"a\",\"b\":mailto:a\nEND:VEVENT\nEND:VCALENDAR")
+    let text = icalendar.write(cal) ?? ""
+    assert text.contains("ATTENDEE;DIR=\"people\";MEMBER=\"a\",\"b\":mailto:a")
+}
+
+test "fold at 75 bytes, then 74, never in the middle of a character" {
+    let prefix = ""
+    for _ in 0..67 { prefix.push("x") }
+    let cal = read("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:$prefix\nEND:VEVENT\nEND:VCALENDAR")
+    let short = icalendar.write(cal) ?? ""
+    assert short.contains("SUMMARY:$prefix\r\nEND:")
+    let more = ""
+    for _ in 0..70 { more.push("🌅") }
+    let value = "${prefix[..66]}é$more"
+    cal.components[0].properties[0].value = value.clone()
+    let folded = icalendar.write(cal) ?? ""
+    assert folded.contains("${prefix[..66]}\r\n é")
+    for line in folded.split("\r\n") { assert line.len() <= 75 }
+    let again = read(folded)
+    assert again.components[0].properties[0].value == value
+    assert (icalendar.write(again) ?? "") == folded
+}
+
+test "refuse edits that could inject content or change the component structure" {
+    let cal = read("BEGIN:VCALENDAR\nBEGIN:VEVENT\nX;A=1:x\nEND:VEVENT\nEND:VCALENDAR")
+    cal.components[0].properties[0].value = "x\r\nATTENDEE:y"
+    assert (try icalendar.write(cal)) is .Err(_)
+    cal.components[0].properties[0].value = "ok"
+    cal.components[0].properties[0].params[0].values[0] = "a\"b"
+    assert (try icalendar.write(cal)) is .Err(_)
+    cal.components[0].properties[0].params[0].values[0] = "a\nb"
+    assert (try icalendar.write(cal)) is .Err(_)
+    cal.components[0].properties[0].params[0].values = []
+    assert (try icalendar.write(cal)) is .Err(_)
+    cal.components[0].properties[0].params = []
+    cal.components[0].properties[0].name = "end"
+    assert (try icalendar.write(cal)) is .Err(_)
+    cal.components[0].properties[0].name = "X:Y"
+    assert (try icalendar.write(cal)) is .Err(_)
+    cal.components[0].properties[0].name = "X"
+    cal.components[0].name = "EVENT\nBAD"
+    assert (try icalendar.write(cal)) is .Err(_)
+}
+
+test "nesting has the same limit on input and output" {
+    let text = "BEGIN:VCALENDAR\n"
+    for _ in 0..16 { text.push("BEGIN:X\n") }
+    assert refused("${text}BEGIN:X\n") == 18
+    for _ in 0..16 { text.push("END:X\n") }
+    text.push("END:VCALENDAR")
+    let cal = read(text)
+    assert (try icalendar.write(cal)) is .Ok(_)
+    let wrapper = icalendar.Component { name: "X", properties: [], children: cal.components }
+    let deeper = icalendar.Calendar { properties: [], components: [wrapper] }
+    assert (try icalendar.write(deeper)) is .Err(_)
+}
