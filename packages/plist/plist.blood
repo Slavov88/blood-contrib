@@ -1,0 +1,42 @@
+namespace plist
+
+/// Offset is a zero-based byte position in the XML, or 0 when writing.
+pub struct Error { pub offset: u64, pub reason: str }
+
+/// Dictionaries keep their original order and have unique, case-sensitive keys.
+pub struct Entry { pub key: str, pub value: Value }
+
+/// Date is a UTC string in YYYY-MM-DDTHH:MM:SSZ form. Data holds the decoded bytes.
+pub enum Value {
+    String(str),
+    Integer(i64),
+    Real(f64),
+    Bool(bool),
+    Date(str),
+    Data(Vec<u8>),
+    Array(Vec<Value>),
+    Dict(Vec<Entry>),
+}
+
+/// A copy of the value for this key, or None for a missing key or a non-dictionary.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    let .Dict(entries) = v else { return .None }
+    for entry in entries {
+        if entry.key == key { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_BYTES: u64 = 16_777_216
+
+// Validate the civil date rather than converting it to a nanosecond timestamp: property
+// lists can contain years outside a signed 64-bit timestamp's range.
+priv fn valid_date(s: str) -> bool {
+    if s.len() != 20 || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' || s.byte(19) != 'Z' { return false }
+    if s.starts_with("0000") || (try std.time.parse_date(s[..10])) is .Err(_) { return false }
+    for i in 11..19 {
+        if i != 13 && i != 16 && !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    s[11..13] <= "23" && s[14..16] <= "59" && s[17..19] <= "59"
+}

@@ -1,0 +1,67 @@
+namespace plist.tests
+
+priv fn read(src: [u8]) -> plist.Value {
+    let .Ok(v) = try plist.parse(src) else { assert false; return .Bool(false) }
+    v
+}
+
+priv fn bad(src: [u8]) -> bool { (try plist.parse(src)) is .Err(_) }
+
+test "Apple XML header, nested values, dictionary order and scalar types" {
+    let v = read("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>version</key><integer> -7 </integer><key>nested</key><array><false/><true></true><real>1.25e2</real><date>2024-02-29T23:59:59Z</date><data>\n AAH/\t</data><dict/></array></dict></plist>")
+    let .Dict(entries) = v else { assert false; return }
+    assert entries.len() == 2 && entries[0].key == "version" && entries[1].key == "nested"
+    let .Some(.Integer(n)) = v.get("version") else { assert false; return }
+    assert n == -7 && v.get("Version") is .None
+    let .Some(.Array(a)) = v.get("nested") else { assert false; return }
+    assert a.len() == 6 && a[0] is .Bool(false) && a[1] is .Bool(true)
+    let .Real(number) = a[2] else { assert false; return }
+    assert number == 125.0
+    let .Date(when) = a[3] else { assert false; return }
+    assert when == "2024-02-29T23:59:59Z"
+    let .Data(bytes) = a[4] else { assert false; return }
+    assert std.bytes.eq(bytes.view_of(), b"\x00\x01\xff")
+    assert a[5] is .Dict(_)
+}
+
+test "text and keys preserve whitespace, normalize physical newlines and decode entities once" {
+    let v = read("<plist><dict><key> &amp; </key><string>  A\r\n<!-- note -->é&#x1F305;&#13;<![CDATA[<&amp;]]>&amp;lt; </string><key/><string/></dict></plist>")
+    let .Some(.String(s)) = v.get(" & ") else { assert false; return }
+    assert s == "  A\né🌅\r<&amp;&lt; "
+    assert v.get("") is .Some(.String(""))
+}
+
+test "empty scalar and container forms" {
+    let v = read("<plist><array><array/><dict/><string/><data/></array></plist>")
+    let .Array(items) = v else { assert false; return }
+    assert items.len() == 4 && items[0] is .Array(_) && items[1] is .Dict(_)
+    let .Data(bytes) = items[3] else { assert false; return }
+    assert bytes.len() == 0
+}
+
+test "empty, broken and ambiguous documents fail" {
+    assert bad("") && bad(" ") && bad("<plist/>") && bad("<plist></plist>")
+    assert bad("<dict/>") && bad("<plist><true/><false/></plist>")
+    assert bad("<plist><string>text</string>") && bad("<plist><dict/></plist>x")
+    assert bad("<plist><array></dict></plist>") && bad("<plist><dict><key>k</key></dict></plist>")
+    assert bad("<plist><dict><integer>1</integer></dict></plist>")
+    assert bad("<plist><dict><key>a</key><true/><key>&#97;</key><false/></dict></plist>")
+    assert bad("<plist><array>text</array></plist>") && bad("<plist><string><true/></string></plist>")
+    assert bad("<plist version='2.0'><true/></plist>") && bad("<plist><x:string/></plist>")
+    assert bad("<plist><string a='b'>s</string></plist>") && bad("<plist><null/></plist>")
+    assert bad("<!DOCTYPE plist [<!ENTITY x 'test'>]><plist><string>&x;</string></plist>")
+    assert bad(b"<plist><string>\xff</string></plist>") && bad("<plist><string>\x00</string></plist>")
+}
+
+test "DOCTYPE names are exact and an XML declaration cannot interrupt the document" {
+    assert read("<!DOCTYPE   plist><plist><true/></plist>") is .Bool(true)
+    assert bad("<!DOCTYPE plistx><plist><true/></plist>")
+    assert bad("<plist><array><?xml version='1.0'?><true/></array></plist>")
+    let .Err(err) = try plist.parse("<plist><integer>x</integer></plist>") else { assert false; return }
+    assert err.offset == 7 && err.reason != ""
+}
+
+test "malformed scalars return errors" {
+    let invalid = ["<integer/>", "<integer>1.5</integer>", "<integer>9223372036854775808</integer>", "<real>nan</real>", "<real>infinity</real>", "<real>1e</real>", "<true>no</true>", "<date>2023-02-29T09:10:11Z</date>", "<date>2000-01-01T24:00:00Z</date>", "<data>AA=!</data>", "<data>AAAAA</data>", "<string>&bogus;</string>", "<string>&#0;</string>", "<string>A & B</string>"]
+    for value in invalid { assert bad("<plist>$value</plist>") }
+}

@@ -1,0 +1,6 @@
+/// Reads and writes Apple XML property lists.
+Package {
+    name: "plist"
+    caps: []
+    deps: [Dep { name: "xml", source: .Blood }]
+}

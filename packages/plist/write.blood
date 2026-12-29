@@ -1,0 +1,74 @@
+namespace plist
+
+/// Writes a compact UTF-8 plist document, retaining the order of dictionary entries.
+pub fn write(value: Value) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">")
+    put(mut out, value, 0)?
+    out.push_str("</plist>\n")
+    check_size(out.len())?
+    let .Ok(text) = try std.bytes.Bytes.into_str(move out) else { fail Error { offset: 0, reason: "invalid UTF-8" } }
+    text
+}
+
+priv fn check_size(n: u64) fails { Error } {
+    if n > MAX_BYTES { fail Error { offset: 0, reason: "plist exceeds 16 MiB" } }
+}
+
+priv fn put(mut out: std.bytes.Bytes, v: Value, depth: u64) fails { Error } {
+    if depth >= MAX_DEPTH && (v is .Array(_) || v is .Dict(_)) {
+        fail Error { offset: 0, reason: "too many nested containers" }
+    }
+    match v {
+        .String(text) => put_text(mut out, "string", text)?,
+        .Integer(n) => out.push_str("<integer>$n</integer>"),
+        .Real(n) => {
+            if !std.f64.is_finite(n) { fail Error { offset: 0, reason: "expected a finite real" } }
+            let text = ""
+            std.text.push_f64_shortest(mut text, n)
+            out.push_str("<real>$text</real>")
+        },
+        .Bool(flag) => out.push_str(if flag { "<true/>" } else { "<false/>" }),
+        .Date(date) => {
+            if !valid_date(date) { fail Error { offset: 0, reason: "expected UTC date YYYY-MM-DDTHH:MM:SSZ" } }
+            out.push_str("<date>$date</date>")
+        },
+        .Data(bytes) => {
+            check_size(bytes.len())?
+            out.push_str("<data>")
+            out.push_str(std.enc.base64_str(bytes.view_of(), .Standard))
+            out.push_str("</data>")
+        },
+        .Array(items) => {
+            out.push_str("<array>")
+            for item in items { put(mut out, item, depth + 1)? }
+            out.push_str("</array>")
+        },
+        .Dict(entries) => {
+            let keys = Set.new<str>()
+            out.push_str("<dict>")
+            for entry in entries {
+                if !keys.insert(entry.key.clone()) { fail Error { offset: 0, reason: "duplicate dictionary key" } }
+                put_text(mut out, "key", entry.key)?
+                put(mut out, entry.value, depth + 1)?
+            }
+            out.push_str("</dict>")
+        },
+    }
+    check_size(out.len())?
+}
+
+// xml.escape_text drops invalid XML characters. Refuse them rather than changing the value.
+priv fn put_text(mut out: std.bytes.Bytes, name: str, text: str) fails { Error } {
+    check_size(text.len())?
+    for c in text.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 {
+            fail Error { offset: 0, reason: "invalid XML character in $name" }
+        }
+    }
+    out.push_str("<$name>")
+    xml.escape_text(mut out, text)
+    out.push_str("</$name>")
+}

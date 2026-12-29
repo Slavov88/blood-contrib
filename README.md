@@ -12,6 +12,7 @@ This is a community project. It is not part of Blood, and the Blood team does no
 |---|---|---|
 | [dockerfile](packages/dockerfile) | Reads Dockerfiles into their instructions | @yuseferi |
 | [ini](packages/ini) | Reads and writes INI files, with sections, comments, quoted values and line numbers in errors | @yuseferi |
+| [plist](packages/plist) | Reads and writes Apple XML property lists | @Slavov88 |
 
 To use one:
 

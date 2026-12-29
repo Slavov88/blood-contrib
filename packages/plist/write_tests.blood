@@ -1,0 +1,45 @@
+namespace plist.tests
+
+test "write every type and read back with text and data intact" {
+    let nested: plist.Value = .Array([.Integer(-42), .Real(1.0e-20), .Date("1400-01-02T03:04:05Z"), .Bool(true), .Data([0, 1, 255])])
+    let value: plist.Value = .Dict([
+        plist.Entry { key: "<key&", value: .String("café \r\n& <x> 🌅") },
+        plist.Entry { key: "list", value: nested },
+    ])
+    let text = plist.write(value) ?? ""
+    assert text.contains("<key>&lt;key&amp;</key>") && text.contains("<data>AAH/</data>")
+    let back = read(text)
+    let .Some(.String(s)) = back.get("<key&") else { assert false; return }
+    assert s == "café \r\n& <x> 🌅"
+    let .Some(.Array(a)) = back.get("list") else { assert false; return }
+    assert a.len() == 5 && a[0] is .Integer(-42) && a[3] is .Bool(true)
+    let .Real(number) = a[1] else { assert false; return }
+    assert number == 1.0e-20
+    assert (plist.write(back) ?? "") == text
+}
+
+test "preserve real and integer types including negative zero and signed limits" {
+    let text = "<array><real>-0.0</real><real>1.0</real><integer>-9223372036854775808</integer><integer>9223372036854775807</integer></array>"
+    let back = read("<plist>$text</plist>")
+    assert (plist.write(back) ?? "").contains(text)
+}
+
+test "refuse invalid data on write instead of dropping or replacing it" {
+    assert (try plist.write(.String("a\x01b"))) is .Err(_)
+    assert (try plist.write(.String("\u{ffff}"))) is .Err(_)
+    assert (try plist.write(.Date("2001-02-29T05:10:00Z"))) is .Err(_)
+    assert (try plist.write(.Date("2024-01-01T22:34:56+01:00"))) is .Err(_)
+    let bad_key = plist.Entry { key: "\x00", value: .String("safe") }
+    assert (try plist.write(.Dict([bad_key]))) is .Err(_)
+    let duplicates: Vec<plist.Entry> = [plist.Entry { key: "a", value: .Bool(true) }, plist.Entry { key: "a", value: .Bool(false) }]
+    assert (try plist.write(.Dict(duplicates))) is .Err(_)
+}
+
+test "limit applies equally to reading and writing deeply nested containers" {
+    let text = "<true/>"
+    for _ in 0..32 { text = "<array>$text</array>" }
+    let v = read("<plist>$text</plist>")
+    assert (try plist.write(v)) is .Ok(_)
+    assert bad("<plist><dict><key>x</key>$text</dict></plist>")
+    assert (try plist.write(.Array([v]))) is .Err(_)
+}
