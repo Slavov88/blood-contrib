@@ -1,0 +1,49 @@
+namespace icalendar
+
+/// The four forms of an event date or date-time. The clock is HHMMSS, without the T or Z.
+/// A zoned clock is local to the supplied TZID. No timezone database is consulted.
+pub enum DateTime {
+    Date(std.time.Date),
+    Floating(std.time.Date, str),
+    Utc(std.time.Date, str),
+    Zoned(std.time.Date, str, str),
+}
+
+/// Reads one DTSTART or DTEND value. DATE-TIME is the default; DATE needs VALUE=DATE.
+pub fn Property.date_time(p: Property) -> DateTime fails { Error } {
+    let kind = std.text.ascii_upper_str(p.parameter("VALUE") ?? "DATE-TIME")
+    let zone = p.parameter("TZID")
+    let s = p.value
+    let n = s.len()
+    if n < 8 || !digits(s, 0, 8) { fail Error { line: 0, reason: "expected YYYYMMDD" } }
+    let iso = "${s[..4]}-${s[4..6]}-${s[6..8]}"
+    let .Ok(date) = try std.time.parse_date(iso) else { fail Error { line: 0, reason: "invalid calendar date" } }
+    if kind == "DATE" {
+        if n != 8 || zone.is_some() { fail Error { line: 0, reason: "DATE cannot have a time or TZID" } }
+        return .Date(date)
+    }
+    if kind != "DATE-TIME" || (n != 15 && n != 16) || std.text.ascii_upper(s.byte(8)) != 'T' || !digits(s, 9, 15) {
+        fail Error { line: 0, reason: "expected YYYYMMDDTHHMMSS with optional Z" }
+    }
+    // RFC 5545 allows second 60 to represent a positive leap second.
+    if s[9..11] > "23" || s[11..13] > "59" || s[13..15] > "60" {
+        fail Error { line: 0, reason: "invalid clock time" }
+    }
+    let clock = s[9..15].clone()
+    if n == 16 {
+        if std.text.ascii_upper(s.byte(15)) != 'Z' || zone.is_some() {
+            fail Error { line: 0, reason: "expected Z and no TZID for UTC" }
+        }
+        return .Utc(date, clock)
+    }
+    if zone is .Some(id) {
+        if id == "" { fail Error { line: 0, reason: "empty TZID" } }
+        return .Zoned(date, clock, id)
+    }
+    .Floating(date, clock)
+}
+
+priv fn digits(s: str, start: u64, end: u64) -> bool {
+    for i in start..end { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}

@@ -1,0 +1,63 @@
+namespace icalendar
+
+/// Writes one calendar with CRLF endings. Rejects values that could inject extra lines.
+pub fn write(calendar: Calendar) -> str fails { Error } {
+    let out = ""
+    write_component(mut out, "VCALENDAR", calendar.properties, calendar.components, 0)?
+    out
+}
+
+priv fn write_component(mut out: str, name: str, properties: [Property], children: [Component], depth: u64) fails { Error } {
+    fold(mut out, "BEGIN:$name")
+    for p in properties { fold(mut out, property_line(p)?) }
+    for c in children {
+        let tag = std.text.ascii_upper_str(c.name)
+        check_child(tag, depth, 0)?
+        write_component(mut out, tag, c.properties, c.children, depth + 1)?
+    }
+    fold(mut out, "END:$name")
+}
+
+priv fn property_line(p: Property) -> str fails { Error } {
+    let line = std.text.ascii_upper_str(p.name)
+    if !token(line) || line == "BEGIN" || line == "END" {
+        fail Error { line: 0, reason: "invalid property name" }
+    }
+    for param in p.params {
+        if !token(param.name) || param.values.len() == 0 {
+            fail Error { line: 0, reason: "expected a parameter name and at least one value" }
+        }
+        let key = std.text.ascii_upper_str(param.name)
+        line.push(";$key=")
+        // These parameters use quoted values in their own grammar (RFC 5545 section 3.2).
+        let quoted = key == "ALTREP" || key == "DIR" || key == "MEMBER" || key == "SENT-BY" || key == "DELEGATED-TO" || key == "DELEGATED-FROM"
+        let first = true
+        for v in param.values {
+            if !first { line.push(",") }
+            first = false
+            if v.contains("\"") { fail Error { line: 0, reason: "quote in parameter value" } }
+            if quoted || v.contains(":") || v.contains(",") || v.contains(";") {
+                line.push("\"$v\"")
+            } else { line.push(v) }
+        }
+    }
+    line.push(":")
+    line.push(p.value)
+    if !printable(line) { fail Error { line: 0, reason: "control character in content line" } }
+    line
+}
+
+// The space at the start of each continuation counts towards the 75-octet limit.
+priv fn fold(mut out: str, line: str) {
+    let start: u64 = 0
+    let width: u64 = 75
+    while line.len() - start > width {
+        let cut = line.floor_char_boundary(start + width)
+        out.push(line[start..cut])
+        out.push("\r\n ")
+        start = cut
+        width = 74
+    }
+    out.push(line[start..])
+    out.push("\r\n")
+}

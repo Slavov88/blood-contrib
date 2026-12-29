@@ -1,0 +1,133 @@
+namespace icalendar
+
+priv const MAX_DEPTH: u64 = 16
+
+@derive(Copy)
+priv struct Cursor { pos: u64, line: u64 }
+
+/// Reads one UTF-8 calendar. Accepts CRLF or LF, and a final line without a newline.
+pub fn parse(src: [u8]) -> Calendar fails { Error } {
+    let cursor = Cursor { pos: 0, line: 1 }
+    if src.len() >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { cursor.pos = 3 }
+    if cursor.pos == src.len() { fail Error { line: 1, reason: "empty calendar" } }
+    let first = content_line(src, mut cursor)?
+    if !std.text.eq_ignore_ascii_case(first, "BEGIN:VCALENDAR") {
+        fail Error { line: 1, reason: "expected BEGIN:VCALENDAR" }
+    }
+    let root = component(src, mut cursor, "VCALENDAR", 0)?
+    if cursor.pos != src.len() { fail Error { line: cursor.line, reason: "text after END:VCALENDAR" } }
+    Calendar { properties: root.properties, components: root.children }
+}
+
+priv fn component(src: [u8], mut cursor: Cursor, name: str, depth: u64) -> Component fails { Error } {
+    let c = Component { name: name.clone(), properties: [], children: [] }
+    while cursor.pos < src.len() {
+        let at = cursor.line
+        let line = content_line(src, mut cursor)?
+        let p = property(line, at)?
+        if p.name == "BEGIN" || p.name == "END" {
+            if p.params.len() != 0 || !token(p.value) {
+                fail Error { line: at, reason: "expected a component name without parameters" }
+            }
+            let tag = std.text.ascii_upper_str(p.value)
+            if p.name == "END" {
+                if tag != name { fail Error { line: at, reason: "expected END:$name" } }
+                return c
+            }
+            check_child(tag, depth, at)?
+            c.children.push(component(src, mut cursor, tag, depth + 1)?)
+        } else {
+            if c.children.len() > 0 { fail Error { line: at, reason: "property after child component" } }
+            c.properties.push(p)
+        }
+    }
+    fail Error { line: cursor.line, reason: "missing END:$name" }
+}
+
+priv fn check_child(name: str, depth: u64, at: u64) fails { Error } {
+    if depth >= MAX_DEPTH { fail Error { line: at, reason: "too many nested components" } }
+    if !token(name) || name == "VCALENDAR" || (depth > 0 && name == "VEVENT") {
+        fail Error { line: at, reason: "invalid child component" }
+    }
+}
+
+// Unfold bytes before decoding: a sender may have split a UTF-8 scalar across two lines.
+priv fn content_line(src: [u8], mut cursor: Cursor) -> str fails { Error } {
+    let at = cursor.line
+    let buf = std.bytes.Bytes.new()
+    if src[cursor.pos] == ' ' || src[cursor.pos] == '\t' {
+        fail Error { line: at, reason: "continuation without a preceding line" }
+    }
+    while cursor.pos < src.len() {
+        let lf = std.bytes.find_byte(src, cursor.pos, src.len(), '\n')
+        let end = lf
+        if lf < src.len() && end > cursor.pos && src[end - 1] == '\r' { end -= 1 }
+        buf.push_bytes(src[cursor.pos..end])
+        cursor.line += 1
+        cursor.pos = if lf == src.len() { lf } else { lf + 1 }
+        if cursor.pos == src.len() || (src[cursor.pos] != ' ' && src[cursor.pos] != '\t') { break }
+        cursor.pos += 1
+    }
+    let .Ok(s) = try buf.to_str() else { fail Error { line: at, reason: "invalid UTF-8" } }
+    if !printable(s) { fail Error { line: at, reason: "control character in content line" } }
+    s
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    true
+}
+
+priv fn token_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' { break }
+        i += 1
+    }
+    i
+}
+
+priv fn token(s: str) -> bool { s != "" && token_end(s, 0) == s.len() }
+
+priv fn property(s: str, at: u64) -> Property fails { Error } {
+    let i = token_end(s, 0)
+    if i == 0 { fail Error { line: at, reason: "expected property name" } }
+    let name = std.text.ascii_upper_str(s[..i].clone())
+    let params: Vec<Parameter> = []
+    while i < s.len() && s.byte(i) == ';' {
+        let start = i + 1
+        i = token_end(s, start)
+        if i == start || i == s.len() || s.byte(i) != '=' {
+            fail Error { line: at, reason: "expected parameter name and =" }
+        }
+        let key = std.text.ascii_upper_str(s[start..i].clone())
+        let values: Vec<str> = []
+        // Each comma-separated value can be quoted independently (RFC 5545 section 3.2).
+        while true {
+            i += 1
+            if i < s.len() && s.byte(i) == '"' {
+                let from = i + 1
+                let close = s.find_from("\"", from) ?? s.len()
+                if close == s.len() { fail Error { line: at, reason: "unclosed parameter quote" } }
+                values.push(s[from..close].clone())
+                i = close + 1
+            } else {
+                let from = i
+                while i < s.len() {
+                    let b = s.byte(i)
+                    if b == ',' || b == ';' || b == ':' || b == '"' { break }
+                    i += 1
+                }
+                values.push(s[from..i].clone())
+            }
+            if i == s.len() || s.byte(i) != ',' { break }
+        }
+        params.push(Parameter { name: key, values })
+    }
+    if i == s.len() || s.byte(i) != ':' { fail Error { line: at, reason: "expected : before property value" } }
+    Property { name, params, value: s[i + 1..].clone() }
+}

@@ -1,0 +1,5 @@
+/// Reads and writes iCalendar events (.ics), including folded lines and quoted parameters.
+Package {
+    name: "icalendar"
+    caps: []
+}
