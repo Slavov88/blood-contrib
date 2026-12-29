@@ -1,0 +1,155 @@
+namespace shellwords
+
+/// Why a command line could not be split, and the 0-based character index where the problem starts.
+@derive(Eq, Show)
+pub struct Error { pub at: u64, pub reason: str }
+
+/// Splits a command line into words using POSIX-style quoting and backslash escapes.
+/// Matches Python's `shlex.split(src, comments=False, posix=True)`.
+pub fn split(src: str) -> Vec<str> fails { Error } {
+    split_inner(src, false)?
+}
+
+/// Splits a command line like `split`, except that an unquoted, unescaped `#` starts a comment
+/// that runs until the next `\n` or the end of the input.
+/// Matches Python's `shlex.split(src, comments=True, posix=True)`.
+pub fn split_with_comments(src: str) -> Vec<str> fails { Error } {
+    split_inner(src, true)?
+}
+
+/// Quotes a word so a POSIX shell and `split` read it back unchanged.
+/// Empty words become `''`. Words made only of safe ASCII characters are returned as-is.
+pub fn quote(word: str) -> str {
+    if word == "" { return "''" }
+    let safe = for c: u32 in std.text.chars(word) {
+        if !is_safe_char(c) { break false }
+    } else {
+        true
+    }
+    if safe { return word.clone() }
+    let out = "'"
+    for c: u32 in std.text.chars(word) {
+        if c == 39 {
+            out.push("'\"'\"'")
+        } else {
+            std.text.push_char(mut out, std.text.Char(c))
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// Quotes each word with `quote` and joins them with single spaces.
+pub fn join(words: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for w in words {
+        quoted.push(quote(w))
+    }
+    std.text.join(quoted, " ")
+}
+
+priv fn split_inner(src: str, comments: bool) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let token = ""
+    let quoted = false
+    // state: 0 = space, 1 = word, 2 = single-quoted, 3 = double-quoted, 4 = comment
+    let state: u8 = 0
+    let escaped = false
+    let esc_state: u8 = 0
+    let open_at: u64 = 0
+    let esc_at: u64 = 0
+    let idx: u64 = 0
+
+    for c: u32 in std.text.chars(src) {
+        if state == 4 {
+            if c == 10 { state = 0 }
+        } else if escaped {
+            escaped = false
+            if esc_state == 3 {
+                if c != 34 && c != 92 {
+                    std.text.push_char(mut token, std.text.Char(92))
+                }
+                std.text.push_char(mut token, std.text.Char(c))
+                state = 3
+            } else {
+                std.text.push_char(mut token, std.text.Char(c))
+                state = 1
+            }
+        } else if state == 2 {
+            if c == 39 {
+                state = 1
+            } else {
+                std.text.push_char(mut token, std.text.Char(c))
+            }
+        } else if state == 3 {
+            if c == 34 {
+                state = 1
+            } else if c == 92 {
+                escaped = true
+                esc_state = 3
+                esc_at = idx
+            } else {
+                std.text.push_char(mut token, std.text.Char(c))
+            }
+        } else if is_ws(c) {
+            if state == 1 {
+                if token != "" || quoted {
+                    out.push(token)
+                    token = ""
+                    quoted = false
+                }
+                state = 0
+            }
+        } else if comments && c == 35 {
+            if state == 1 && (token != "" || quoted) {
+                out.push(token)
+                token = ""
+                quoted = false
+            }
+            state = 4
+        } else if c == 39 {
+            quoted = true
+            state = 2
+            open_at = idx
+        } else if c == 34 {
+            quoted = true
+            state = 3
+            open_at = idx
+        } else if c == 92 {
+            escaped = true
+            esc_state = 1
+            esc_at = idx
+            state = 1
+        } else {
+            std.text.push_char(mut token, std.text.Char(c))
+            state = 1
+        }
+        idx += 1
+    }
+
+    if escaped {
+        fail Error { at: esc_at, reason: "no character after backslash" }
+    }
+    if state == 2 {
+        fail Error { at: open_at, reason: "unclosed single quote" }
+    }
+    if state == 3 {
+        fail Error { at: open_at, reason: "unclosed double quote" }
+    }
+    if state == 1 && (token != "" || quoted) {
+        out.push(token)
+    }
+    out
+}
+
+priv fn is_ws(c: u32) -> bool {
+    c == 32 || c == 9 || c == 13 || c == 10
+}
+
+priv fn is_safe_char(c: u32) -> bool {
+    (c >= 97 && c <= 122)
+        || (c >= 65 && c <= 90)
+        || (c >= 48 && c <= 57)
+        || c == 95 || c == 64 || c == 37 || c == 43 || c == 61
+        || c == 58 || c == 44 || c == 46 || c == 47 || c == 45
+}
