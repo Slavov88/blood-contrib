@@ -1,0 +1,170 @@
+namespace plist.tests
+
+// Hand-built bplist00 with one-byte object offsets and references. Independent of the writer.
+priv fn fixture(objects: [u8], offsets: [u8], root: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("bplist00")
+    out.push_bytes(objects)
+    let table = out.len()
+    out.push_bytes(offsets)
+    out.push_u64_be(0x0101)
+    out.push_u64_be(offsets.len())
+    out.push_u64_be(root)
+    out.push_u64_be(table)
+    out
+}
+
+priv fn binary(src: [u8]) -> plist.Value {
+    let .Ok(value) = try plist.parse_binary(src) else { assert false; return .Bool(false) }
+    value
+}
+
+priv fn invalid_binary(src: [u8]) -> bool { (try plist.parse_binary(src)) is .Err(_) }
+
+test "binary plist reads booleans and rejects every truncated prefix" {
+    let wire = fixture(b"\x09", b"\x08", 0)
+    assert binary(wire) is .Bool(true)
+    for i in 0..wire.len() { assert invalid_binary(wire[..i]) }
+    assert invalid_binary("<plist><true/></plist>")
+    assert bad(wire)
+}
+
+test "binary object IDs need not follow file order, and sharing is not a cycle" {
+    // ID 2 is the root array; ID 0 (the nested array) follows ID 1 (the integer).
+    let wire = fixture(b"\x10\xff\xa1\x01\xa2\x00\x00", b"\x0a\x08\x0c", 2)
+    let .Array(items) = binary(wire) else { assert false; return }
+    assert items.len() == 2
+    for item in items {
+        let .Array(child) = item else { assert false; return }
+        assert child.len() == 1 && child[0] is .Integer(255)
+    }
+}
+
+test "binary trailer and object errors point to the offending field" {
+    let wire = fixture(b"\x09", b"\x08", 1)
+    let .Err(root) = try plist.parse_binary(wire) else { assert false; return }
+    assert root.offset == wire.len() - 16
+    wire[wire.len() - 25] = 0
+    let .Err(width) = try plist.parse_binary(wire) else { assert false; return }
+    assert width.offset == wire.len() - 25
+    let bad_ref = fixture(b"\xa1\x01", b"\x08", 0)
+    let .Err(ref_error) = try plist.parse_binary(bad_ref) else { assert false; return }
+    assert ref_error.offset == 9
+}
+
+test "eight-byte indexes and offsets are unsigned and checked before use" {
+    let wire = std.bytes.of_str("bplist00")
+    wire.push(0xa1)
+    wire.push_u64_be(1)
+    wire.push(0x09)
+    wire.push_u64_be(8)
+    wire.push_u64_be(17)
+    wire.push_u64_be(0x0808)
+    wire.push_u64_be(2)
+    wire.push_u64_be(0)
+    wire.push_u64_be(18)
+    let .Array(items) = binary(wire) else { assert false; return }
+    assert items.len() == 1 && items[0] is .Bool(true)
+    wire.put_u64_be(9, std.u64.MAX)
+    assert invalid_binary(wire)
+    wire.put_u64_be(9, 1)
+    wire.put_u64_be(18, std.u64.MAX)
+    assert invalid_binary(wire)
+}
+
+test "binary object references must exist and cannot form cycles" {
+    assert invalid_binary(fixture(b"\xa1\x01", b"\x08", 0))
+    assert invalid_binary(fixture(b"\xa1\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\xa1\x01\xa1\x00", b"\x08\x0a", 0))
+    assert invalid_binary(fixture(b"\x09", b"\x08", 1))
+}
+
+test "binary trailer, offsets and object boundaries are checked before slicing" {
+    let wire = fixture(b"\x09", b"\x08", 0)
+    for field in [7u64, 9, 16, 17, 18, 26, 34] {
+        let wrong = wire.clone()
+        wrong[field] = 255
+        assert invalid_binary(wrong)
+    }
+    assert invalid_binary(fixture(b"\x09", b"\x07", 0))
+    assert invalid_binary(fixture(b"\x09", b"\x09", 0))
+    assert invalid_binary(fixture(b"\xa1\x01\x41\x09", b"\x08\x0a\x0b", 0))
+    assert invalid_binary(fixture(b"\xa2\x01\x02\x09", b"\x08\x0b\x0b", 0))
+    assert invalid_binary(fixture(b"\x09\x08", b"\x08\x09", 0))
+    assert binary(fixture(b"\x0f\x09\x0f", b"\x09", 0)) is .Bool(true)
+}
+
+test "binary scalars check lengths, integer signs, float widths and surrogate pairs" {
+    let .Real(f) = binary(fixture(b"\x22\x3f\xc0\x00\x00", b"\x08", 0)) else { assert false; return }
+    assert f == 1.5
+    assert binary(fixture(b"\x12\xff\xff\xff\xff", b"\x08", 0)) is .Integer(4294967295)
+    assert binary(fixture(b"\x13\xff\xff\xff\xff\xff\xff\xff\xff", b"\x08", 0)) is .Integer(-1)
+    assert binary(fixture(b"\x62\xd8\x3d\xdc\xa7", b"\x08", 0)) is .String("💧")
+    assert binary(fixture(b"\x5f\x10\x0fabcdefghijklmno", b"\x08", 0)) is .String("abcdefghijklmno")
+    assert invalid_binary(fixture(b"\x51\xff", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x61\xd8\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x61\xdc\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x22\x7f\x80\x00\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x33\x3f\xe0\x00\x00\x00\x00\x00\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x33\x7f\xef\xff\xff\xff\xff\xff\xff", b"\x08", 0))
+}
+
+test "invalid markers, truncated values and oversized extended counts return errors" {
+    assert invalid_binary(fixture(b"\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x80\x01", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x13\x04", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x4f", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x4f\x08", b"\x08", 0))
+    assert invalid_binary(fixture(b"\x4f\x11\x00", b"\x08", 0))
+    assert invalid_binary(fixture(b"\xdf\x13\xff\xff\xff\xff\xff\xff\xff\xff", b"\x08", 0))
+}
+
+test "binary dictionary keys must be strings and unique by decoded text" {
+    assert invalid_binary(fixture(b"\xd1\x01\x01\x08", b"\x08\x0b", 0))
+    assert invalid_binary(fixture(b"\xd2\x01\x02\x03\x03\x51a\x61\x00a\x08", b"\x08\x0d\x0f\x12", 0))
+}
+
+test "a shared child can exceed the depth limit on its second path" {
+    // Visit ID 3 directly, then through IDs 1 and 2. Only the longer path has 33 containers.
+    let objects: Vec<u8> = [0xa2, 3, 1]
+    let offsets: Vec<u8> = [8]
+    for id in 1..33 {
+        offsets.push((8 + objects.len()).to_u8())
+        objects.push(0xa1)
+        objects.push((id + 1).to_u8())
+    }
+    offsets.push((8 + objects.len()).to_u8())
+    objects.push(0x08)
+    assert invalid_binary(fixture(objects, offsets, 0))
+}
+
+test "repeated scalar payloads count towards the byte limit even with few objects" {
+    // 257 references to the same 64 KiB data object. Only two objects on disk.
+    let wire = std.bytes.of_str("bplist00")
+    wire.push_bytes(b"\xaf\x11\x01\x01")
+    wire.resize_u8(269, 1)
+    wire.push_bytes(b"\x4f\x12\x00\x01\x00\x00")
+    wire.resize_u8(275 + 65536, 0)
+    let table = wire.len()
+    wire.push_u32_be(8)
+    wire.push_u32_be(269)
+    wire.push_u64_be(0x0401)
+    wire.push_u64_be(2)
+    wire.push_u64_be(0)
+    wire.push_u64_be(table)
+    let .Err(err) = try plist.parse_binary(wire) else { assert false; return }
+    assert err.offset == 268
+}
+
+test "an exponentially expanding DAG fails before allocating its tree" {
+    let objects: Vec<u8> = []
+    let offsets: Vec<u8> = []
+    for i in 0..18 {
+        offsets.push((8 + objects.len()).to_u8())
+        objects.push(0xa2)
+        objects.push((i + 1).to_u8())
+        objects.push((i + 1).to_u8())
+    }
+    offsets.push((8 + objects.len()).to_u8())
+    objects.push(0x09)
+    assert invalid_binary(fixture(objects, offsets, 0))
+}

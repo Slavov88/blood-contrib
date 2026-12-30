@@ -1,0 +1,130 @@
+namespace plist
+
+// Memoize the cost of a subtree, not a Value. A small DAG of repeated references
+// can otherwise cause exponential work or allocation before the first error.
+@derive(Copy)
+priv struct Cost { visiting: bool, nodes: u64, payload: u64, height: u64 }
+
+priv fn validate_tree(src: [u8], table: Table, root: u64) fails { Error } {
+    let costs = Vec.filled(table.objects.len(), Cost { visiting: false, nodes: 0, payload: 0, height: 0 })
+    let _ = measure(src, table, mut costs, root, 0)?
+    for id in 0..costs.len() {
+        if costs[id].nodes == 0 { fail Error { offset: table.objects[id].at, reason: "unreachable object" } }
+    }
+}
+
+priv fn measure(src: [u8], table: Table, mut costs: Vec<Cost>, id: u64, depth: u64) -> Cost fails { Error } {
+    let obj = table.objects[id]
+    let kind = src[obj.at] & 0xf0
+    let cost = costs[id]
+    if cost.visiting { fail Error { offset: obj.at, reason: "cyclic object reference" } }
+    if cost.nodes != 0 { return cost }
+    cost.nodes = 1
+    if kind == 0xa0 || kind == 0xd0 {
+        if depth >= MAX_DEPTH { fail Error { offset: obj.at, reason: "too many nested containers" } }
+        costs[id].visiting = true
+        cost.height = 1
+        let slot = obj.body
+        while slot < obj.end {
+            let child = unsigned_be(src, slot, table.ref_size)
+            if child >= costs.len() { fail Error { offset: slot, reason: "invalid object reference" } }
+            let part = measure(src, table, mut costs, child, depth + 1)?
+            // Every child is already bounded. Charge its full cost on every edge,
+            // including the height of a cached child reached along a deeper path.
+            cost.nodes += part.nodes
+            cost.payload += part.payload
+            cost.height = std.num.max(cost.height, part.height + 1)
+            if cost.nodes > MAX_OBJECTS || cost.payload > MAX_BYTES || cost.height > MAX_DEPTH {
+                fail Error { offset: slot, reason: "expanded binary plist exceeds limits" }
+            }
+            slot += table.ref_size
+        }
+    } else {
+        cost.payload = obj.end - obj.body
+    }
+    costs[id] = cost
+    cost
+}
+
+// Object bounds, references, depth and expansion were checked before materialization.
+priv fn decode_object(src: [u8], table: Table, id: u64) -> Value fails { Error } {
+    let obj = table.objects[id]
+    let bytes = src[obj.body..obj.end]
+    let tag = src[obj.at]
+    if tag == 0x08 || tag == 0x09 { return .Bool(tag == 0x09) }
+    if tag == 0x33 { return .Date(binary_date(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0)), obj.at)?) }
+    match tag & 0xf0 {
+        // Only the eight-byte integer uses a sign bit; shorter encodings zero-extend.
+        0x10 => .Integer(unsigned_be(bytes, 0, bytes.len()).cast_signed()),
+        0x20 => {
+            let n = if tag == 0x22 { std.f32.from_bits(std.bytes.load_u32_be(bytes, 0)).to_f64() } else {
+                std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            }
+            if !std.f64.is_finite(n) { fail Error { offset: obj.at, reason: "expected a finite real" } }
+            .Real(n)
+        },
+        0x40 => .Data(bytes.to_vec()),
+        0x50 | 0x60 => .String(binary_text(src, obj)?),
+        0xa0 => {
+            let count = bytes.len() / table.ref_size
+            let items = Vec.with_capacity<Value>(count)
+            for i in 0..count {
+                let child = unsigned_be(bytes, i * table.ref_size, table.ref_size)
+                items.push(decode_object(src, table, child)?)
+            }
+            .Array(items)
+        },
+        0xd0 => {
+            // Dictionaries store all key references first, then all value references.
+            let half = bytes.len() / 2
+            let count = half / table.ref_size
+            let entries = Vec.with_capacity<Entry>(count)
+            let keys = Set.new<str>()
+            for i in 0..count {
+                let slot = i * table.ref_size
+                let key_id = unsigned_be(bytes, slot, table.ref_size)
+                let key = binary_text(src, table.objects[key_id])?
+                if !keys.insert(key.clone()) { fail Error { offset: obj.body + slot, reason: "duplicate dictionary key" } }
+                let child = unsigned_be(bytes, half + slot, table.ref_size)
+                entries.push(Entry { key, value: decode_object(src, table, child)? })
+            }
+            .Dict(entries)
+        },
+        _ => fail Error { offset: obj.at, reason: "unsupported binary plist marker" },
+    }
+}
+
+priv fn binary_text(src: [u8], obj: Object) -> str fails { Error } {
+    let bytes = src[obj.body..obj.end]
+    let kind = src[obj.at] & 0xf0
+    if kind == 0x50 {
+        return std.bytes.to_str_ascii(bytes) catch {
+            std.Malformed { at } => fail Error { offset: obj.body + at, reason: "expected ASCII" }
+        }
+    }
+    if kind != 0x60 { fail Error { offset: obj.at, reason: "dictionary keys must be strings" } }
+    let units = Vec.with_capacity<u16>(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 { units.push(std.bytes.load_u16_be(bytes, 2 * i)) }
+    std.utf16.utf16_to_utf8_strict(units) catch {
+        std.Malformed { at } => fail Error { offset: obj.body + 2 * at, reason: "invalid UTF-16" }
+    }
+}
+
+// Seconds since 2001-01-01. Use civil days rather than nanoseconds to cover years 1..9999.
+priv const APPLE_EPOCH_DAY: i64 = 11_323
+
+priv fn binary_date(seconds: f64, at: u64) -> str fails { Error } {
+    if !std.f64.is_finite(seconds) || seconds < -63113904000.0 || seconds > 252423993599.0 || seconds.trunc() != seconds {
+        fail Error { offset: at, reason: "date outside years 0001..9999 or not a whole second" }
+    }
+    let n = seconds.to_i64()
+    let day = std.time.civil_from_days(APPLE_EPOCH_DAY + n.div_floor(86400))
+    let rem = n.rem_floor(86400)
+    let time = std.time.TimeOfDay {
+        hour: std.time.Hour((rem / 3600).to_u8()),
+        minute: std.time.Minute((rem / 60 % 60).to_u8()),
+        second: std.time.Second((rem % 60).to_u8()),
+        nano: 0,
+    }
+    std.time.format_datetime_utc(std.time.DateTime { date: day, time })
+}

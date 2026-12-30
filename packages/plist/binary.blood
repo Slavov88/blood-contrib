@@ -1,0 +1,110 @@
+namespace plist
+
+// Bound both the on-disk object table and the expanded Value tree (including dict keys).
+priv const MAX_OBJECTS: u64 = 262_144
+
+@derive(Copy)
+priv struct Object { at: u64, body: u64, end: u64 }
+
+priv struct Table { objects: Vec<Object>, ref_size: u64 }
+
+/// Reads one bplist00 document. Shared references become independent values.
+pub fn parse_binary(src: [u8]) -> Value fails { Error } {
+    check_size(src.len())?
+    if src.len() < 42 || !std.bytes.eq(src[..8], b"bplist00") {
+        fail Error { offset: 0, reason: "expected a bplist00 document" }
+    }
+    let trailer = src.len() - 32
+    let width = src[trailer + 6].to_u64()
+    let ref_size = src[trailer + 7].to_u64()
+    if !valid_width(width) { fail Error { offset: trailer + 6, reason: "invalid offset width" } }
+    if !valid_width(ref_size) { fail Error { offset: trailer + 7, reason: "invalid reference width" } }
+    let count = std.bytes.load_u64_be(src, trailer + 8)
+    let root = std.bytes.load_u64_be(src, trailer + 16)
+    let start = std.bytes.load_u64_be(src, trailer + 24)
+    if count == 0 || count > MAX_OBJECTS { fail Error { offset: trailer + 8, reason: "invalid object count" } }
+    if root >= count { fail Error { offset: trailer + 16, reason: "invalid root reference" } }
+    // Compare by subtraction only after bounding start. count * width is now small.
+    if start <= 8 || start > trailer || trailer - start != count * width || count > start - 8 {
+        fail Error { offset: trailer + 24, reason: "invalid offset table" }
+    }
+    let objects = Vec.with_capacity<Object>(count)
+    let order = Vec.with_capacity<u64>(count)
+    for id in 0..count {
+        let slot = start + id * width
+        let at = unsigned_be(src, slot, width)
+        if at < 8 || at >= start { fail Error { offset: slot, reason: "object offset outside object table" } }
+        objects.push(object_at(src[..start], at, ref_size)?)
+        order.push(id)
+    }
+    // Physical order need not match reference order. Check each gap only once.
+    order.sort_by_key { id => objects[id].at }
+    let end: u64 = 8
+    for id in order {
+        let obj = objects[id]
+        if obj.at < end { fail Error { offset: obj.at, reason: "overlapping objects" } }
+        padding(src, end, obj.at)?
+        end = obj.end
+    }
+    padding(src, end, start)?
+    let table = Table { objects, ref_size }
+    validate_tree(src, table, root)?
+    decode_object(src, table, root)?
+}
+
+priv fn padding(src: [u8], from: u64, to: u64) fails { Error } {
+    for i in from..to {
+        if src[i] != 0x0f { fail Error { offset: i, reason: "expected a fill byte between objects" } }
+    }
+}
+
+priv fn valid_width(n: u64) -> bool { n == 1 || n == 2 || n == 4 || n == 8 }
+
+// Callers check that the entire fixed-width field fits before reading it.
+priv fn unsigned_be(src: [u8], at: u64, width: u64) -> u64 {
+    match width {
+        1 => src[at].to_u64(),
+        2 => std.bytes.load_u16_be(src, at).to_u64(),
+        4 => std.bytes.load_u32_be(src, at).to_u64(),
+        _ => std.bytes.load_u64_be(src, at),
+    }
+}
+
+// 0xf in the length nibble means a following integer, not an object reference.
+priv fn object_at(src: [u8], at: u64, ref_size: u64) -> Object fails { Error } {
+    let tag = src[at]
+    let body = at + 1
+    let size: u64 = 0
+    if tag == 0x08 || tag == 0x09 {
+        return Object { at, body, end: body }
+    } else if tag >= 0x10 && tag <= 0x13 {
+        size = 1u64 << (tag - 0x10).to_u64()
+    } else if tag == 0x22 {
+        size = 4
+    } else if tag == 0x23 || tag == 0x33 {
+        size = 8
+    } else {
+        let unit: u64 = match tag & 0xf0 {
+            0x40 | 0x50 => 1,
+            0x60 => 2,
+            0xa0 => ref_size,
+            0xd0 => 2 * ref_size,
+            _ => fail Error { offset: at, reason: "unsupported binary plist marker" },
+        }
+        let count = (tag & 15).to_u64()
+        if count == 15 {
+            if body == src.len() || src[body] < 0x10 || src[body] > 0x13 {
+                fail Error { offset: body, reason: "expected an integer length" }
+            }
+            let width = 1u64 << (src[body] - 0x10).to_u64()
+            body += 1
+            if width > src.len() - body { fail Error { offset: body, reason: "truncated length" } }
+            count = unsigned_be(src, body, width)
+            body += width
+        }
+        if count > (src.len() - body) / unit { fail Error { offset: at, reason: "invalid object length" } }
+        size = count * unit
+    }
+    if size > src.len() - body { fail Error { offset: at, reason: "truncated object" } }
+    Object { at, body, end: body + size }
+}
