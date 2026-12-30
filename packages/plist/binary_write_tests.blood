@@ -1,0 +1,89 @@
+namespace plist.tests
+
+priv fn encode(v: plist.Value) -> Vec<u8> {
+    let .Ok(data) = try plist.write_binary(v) else { assert false; return [] }
+    data
+}
+
+test "bplist00 writer agrees with small external vectors" {
+    assert encode(.Bool(true)) == fixture(b"\x09", b"\x08", 0)
+    assert encode(.Integer(255)) == fixture(b"\x10\xff", b"\x08", 0)
+    assert encode(.Integer(256)) == fixture(b"\x11\x01\x00", b"\x08", 0)
+    assert encode(.Integer(65536)) == fixture(b"\x12\x00\x01\x00\x00", b"\x08", 0)
+    assert encode(.Integer(-1)) == fixture(b"\x13\xff\xff\xff\xff\xff\xff\xff\xff", b"\x08", 0)
+    assert encode(.String("💧")) == fixture(b"\x62\xd8\x3d\xdc\xa7", b"\x08", 0)
+    assert encode(.Date("2001-01-01T00:00:00Z")) == fixture(b"\x33\x00\x00\x00\x00\x00\x00\x00\x00", b"\x08", 0)
+    assert encode(.Array([])) == fixture(b"\xa0", b"\x08", 0)
+    assert encode(.Dict([])) == fixture(b"\xd0", b"\x08", 0)
+}
+
+test "binary round trip preserves ordered keys, binary-only text, data and numeric types" {
+    let values: Vec<plist.Value> = [
+        .Integer(std.i64.MIN), .Integer(std.i64.MAX), .Bool(false), .String("\x00é雪💧"),
+        .Data([0, 1, 255]), .Real(std.f64.from_bits(0x8000000000000000)), .Real(std.f64.from_bits(1)),
+    ]
+    let original: plist.Value = .Dict([
+        plist.Entry { key: "z", value: .Array(values) },
+        plist.Entry { key: "a💧", value: .String("") },
+    ])
+    let wire = encode(original)
+    let back = binary(wire)
+    let .Dict(entries) = back else { assert false; return }
+    assert entries.len() == 2 && entries[0].key == "z" && entries[1].key == "a💧"
+    let .Some(.Array(items)) = back.get("z") else { assert false; return }
+    assert items.len() == 7 && items[0] is .Integer(std.i64.MIN) && items[1] is .Integer(std.i64.MAX)
+    assert items[2] is .Bool(false) && items[3] is .String("\x00é雪💧")
+    let .Data(bytes) = items[4] else { assert false; return }
+    assert std.bytes.eq(bytes, b"\x00\x01\xff")
+    let .Real(z) = items[5] else { assert false; return }
+    let .Real(tiny) = items[6] else { assert false; return }
+    assert z.to_bits() == 0x8000000000000000 && tiny.to_bits() == 1
+    assert back.get("a💧") is .Some(.String(""))
+    assert encode(back) == wire
+}
+
+test "whole-second dates work before and after the Apple epoch" {
+    for date in ["0001-01-01T00:00:00Z", "2000-02-29T12:34:56Z", "2000-12-31T23:59:59Z", "9999-12-31T23:59:59Z"] {
+        let .Date(back) = binary(encode(.Date(date.clone()))) else { assert false; return }
+        assert back == date
+    }
+}
+
+test "string lengths count UTF-16 units, not scalars or UTF-8 bytes" {
+    let text = "abcdefghijklm💧"
+    let wire = encode(.String(text))
+    assert std.bytes.eq(wire[8..11], b"\x6f\x10\x0f")
+    assert binary(wire) is .String("abcdefghijklm💧")
+}
+
+test "binary length and table widths grow independently" {
+    let payload: Vec<u8> = Vec.filled(256, 123)
+    let wire = encode(.Data(payload.clone()))
+    assert std.bytes.eq(wire[8..12], b"\x4f\x11\x01\x00")
+    assert wire[wire.len() - 26] == 2 && wire[wire.len() - 25] == 1
+    let .Data(bytes) = binary(wire) else { assert false; return }
+    assert bytes == payload
+    let many: Vec<plist.Value> = []
+    for i in 0..260 { many.push(.Integer(i.to_i64())) }
+    let list = encode(.Array(many))
+    assert list[list.len() - 25] == 2
+    let .Array(items) = binary(list) else { assert false; return }
+    assert items.len() == 260 && items[259] is .Integer(259)
+}
+
+test "binary writer rejects duplicate keys, invalid dates and non-finite reals" {
+    let entry = plist.Entry { key: "dup", value: .Bool(true) }
+    assert (try plist.write_binary(.Dict([entry.clone(), entry]))) is .Err(_)
+    assert (try plist.write_binary(.Date("2001-02-29T00:00:00Z"))) is .Err(_)
+    assert (try plist.write_binary(.Date("2001-01-01T00:00:00.5Z"))) is .Err(_)
+    assert (try plist.write_binary(.Real(std.f64.NAN))) is .Err(_)
+    assert (try plist.write_binary(.Real(std.f64.INFINITY))) is .Err(_)
+}
+
+test "binary round trip at the nesting limit and refusal one deeper" {
+    let v: plist.Value = .Bool(false)
+    for _ in 0..32 { v = .Array([v]) }
+    let wire = encode(v)
+    assert encode(binary(wire)) == wire
+    assert (try plist.write_binary(.Array([v]))) is .Err(_)
+}
