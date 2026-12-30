@@ -1,0 +1,659 @@
+namespace stun
+
+/// STUN magic cookie defined by RFC 8489 §5.
+pub const MAGIC_COOKIE: u32 = 0x2112A442
+/// Fixed length of a STUN message header in bytes.
+pub const HEADER_LEN: u64 = 20
+/// XOR mask applied to the IEEE CRC-32 value in `FINGERPRINT` (RFC 8489 §14.7).
+pub const FINGERPRINT_XOR: u32 = 0x5354554E
+/// STUN Binding method (RFC 8489 §5).
+pub const METHOD_BINDING: u16 = 0x0001
+
+// Standard attribute type codes (RFC 8489 §18.2 / §14)
+pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001
+pub const ATTR_USERNAME: u16 = 0x0006
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+pub const ATTR_ERROR_CODE: u16 = 0x0009
+pub const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000A
+pub const ATTR_REALM: u16 = 0x0014
+pub const ATTR_NONCE: u16 = 0x0015
+pub const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+pub const ATTR_PRIORITY: u16 = 0x0024
+pub const ATTR_SOFTWARE: u16 = 0x8022
+pub const ATTR_ALTERNATE_SERVER: u16 = 0x8023
+pub const ATTR_FINGERPRINT: u16 = 0x8028
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029
+
+/// Why a STUN message or attribute could not be encoded, decoded, or verified.
+@derive(Eq, Show)
+pub struct Error { pub at: u64, pub reason: str }
+
+/// The four STUN message classes (RFC 8489 §5).
+@derive(Copy, Eq, Show)
+pub enum Class {
+    Request,
+    Indication,
+    SuccessResponse,
+    ErrorResponse,
+}
+
+/// An IPv4 or IPv6 address.
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+/// An IP address and UDP/TCP port pair.
+@derive(Copy, Eq, Show)
+pub struct SocketAddr {
+    pub ip: IpAddr,
+    pub port: u16,
+}
+
+/// A decoded `ERROR-CODE` attribute (RFC 8489 §14.8).
+@derive(Eq, Show)
+pub struct ErrorCode {
+    pub code: u16,
+    pub reason: str,
+}
+
+/// A raw STUN attribute (type code and unpadded value bytes).
+@derive(Eq, Show)
+pub struct RawAttr {
+    pub kind: u16,
+    pub value: Vec<u8>,
+}
+
+/// A decoded or outgoing STUN message.
+@derive(Eq, Show)
+pub struct Message {
+    pub class: Class,
+    pub method: u16,
+    pub transaction_id: [u8; 12],
+    pub attrs: Vec<RawAttr>,
+}
+
+/// Returns `true` when `bytes` starts with a plausible STUN header (length >= 20,
+/// top two bits zero, magic cookie `0x2112A442`, and body length a multiple of 4).
+pub fn is_stun(bytes: [u8]) -> bool {
+    if bytes.len < HEADER_LEN { return false }
+    let raw_type = std.bytes.load_u16_be(bytes, 0)
+    if (raw_type & 0xC000) != 0 { return false }
+    let msg_len = std.bytes.load_u16_be(bytes, 2).to_u64()
+    if (msg_len & 3) != 0 { return false }
+    std.bytes.load_u32_be(bytes, 4) == MAGIC_COOKIE
+}
+
+/// Encodes a STUN message class and 12-bit method into the 16-bit header type field.
+pub fn encode_type(class: Class, method: u16) -> u16 fails { Error } {
+    if method > 0x0FFF {
+        fail Error { at: 0, reason: "STUN method must fit in 12 bits" }
+    }
+    let cls: u16 = match class {
+        .Request => 0
+        .Indication => 1
+        .SuccessResponse => 2
+        .ErrorResponse => 3
+    }
+    let c0 = cls & 1
+    let c1 = (cls >> 1) & 1
+    (method & 0x000F)
+        | ((method & 0x0070) << 1)
+        | ((method & 0x0F80) << 2)
+        | (c0 << 4)
+        | (c1 << 8)
+}
+
+/// Decodes the 16-bit STUN header type field into its class and 12-bit method.
+pub fn decode_type(raw: u16) -> (Class, u16) fails { Error } {
+    if (raw & 0xC000) != 0 {
+        fail Error { at: 0, reason: "top two bits of STUN message type must be zero" }
+    }
+    let cls_bits = ((raw >> 4) & 1) | (((raw >> 8) & 1) << 1)
+    let class: Class = match cls_bits {
+        0 => .Request
+        1 => .Indication
+        2 => .SuccessResponse
+        _ => .ErrorResponse
+    }
+    let method = (raw & 0x000F) | ((raw & 0x00E0) >> 1) | ((raw & 0x3E00) >> 2)
+    (class, method)
+}
+
+/// Constructs an empty STUN Binding Request with the given 96-bit transaction ID.
+pub fn binding_request(transaction_id: [u8; 12]) -> Message {
+    Message {
+        class: .Request,
+        method: METHOD_BINDING,
+        transaction_id,
+        attrs: [],
+    }
+}
+
+/// Encodes `msg` to wire bytes with zero padding to 4-byte attribute boundaries.
+pub fn encode(msg: Message) -> Vec<u8> fails { Error } {
+    let msg_type = encode_type(msg.class, msg.method)?
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(msg_type)
+    out.push_u16_be(0)
+    out.push_u32_be(MAGIC_COOKIE)
+    out.push_bytes(msg.transaction_id)
+
+    let body_len: u64 = 0
+    for attr in msg.attrs {
+        let vlen = attr.value.len()
+        if vlen > 65535 {
+            fail Error { at: HEADER_LEN + body_len, reason: "attribute value exceeds 65535 bytes" }
+        }
+        let pad = (4 - (vlen & 3)) & 3
+        let step = 4 + vlen + pad
+        if body_len + step > 65535 {
+            fail Error { at: HEADER_LEN + body_len, reason: "STUN message body exceeds 65535 bytes" }
+        }
+        out.push_u16_be(attr.kind)
+        out.push_u16_be(vlen.to_u16())
+        out.push_bytes(attr.value.view_of())
+        let p: u64 = 0
+        while p < pad {
+            out.push_byte(0)
+            p += 1
+        }
+        body_len += step
+    }
+    out.put_u16_be(2, body_len.to_u16())
+    out.into_vec()
+}
+
+/// Decodes a complete STUN message from wire bytes.
+pub fn decode(bytes: [u8]) -> Message fails { Error } {
+    let n = bytes.len
+    if n < HEADER_LEN {
+        fail Error { at: 0, reason: "STUN message shorter than 20-byte header" }
+    }
+    let raw_type = std.bytes.load_u16_be(bytes, 0)
+    let (class, method) = decode_type(raw_type)?
+    let msg_len = std.bytes.load_u16_be(bytes, 2).to_u64()
+    if (msg_len & 3) != 0 {
+        fail Error { at: 2, reason: "STUN message length must be a multiple of 4" }
+    }
+    let cookie = std.bytes.load_u32_be(bytes, 4)
+    if cookie != MAGIC_COOKIE {
+        fail Error { at: 4, reason: "invalid STUN magic cookie" }
+    }
+    if n < HEADER_LEN + msg_len {
+        fail Error { at: n, reason: "STUN message is truncated" }
+    }
+    if n > HEADER_LEN + msg_len {
+        fail Error { at: HEADER_LEN + msg_len, reason: "trailing bytes after STUN message" }
+    }
+    let tid: [u8; 12] = [0; 12]
+    let k: u64 = 0
+    while k < 12 {
+        tid[k] = bytes[8 + k]
+        k += 1
+    }
+    let end = HEADER_LEN + msg_len
+    let attrs: Vec<RawAttr> = []
+    let pos: u64 = HEADER_LEN
+    while pos < end {
+        if end - pos < 4 {
+            fail Error { at: pos, reason: "truncated STUN attribute header" }
+        }
+        let kind = std.bytes.load_u16_be(bytes, pos)
+        let vlen = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
+        let vstart = pos + 4
+        let pad = (4 - (vlen & 3)) & 3
+        let padded = vlen + pad
+        if end - vstart < padded {
+            fail Error { at: pos, reason: "truncated STUN attribute value" }
+        }
+        let val = std.bytes.Bytes.new()
+        val.push_bytes(bytes[vstart..vstart + vlen])
+        attrs.push(RawAttr { kind, value: val.into_vec() })
+        pos = vstart + padded
+    }
+    Message { class, method, transaction_id: tid, attrs }
+}
+
+/// Returns a copy of the first attribute with the given type code, if present.
+pub fn Message.find_attr(m: Message, kind: u16) -> Option<RawAttr> {
+    for a in m.attrs {
+        if a.kind == kind {
+            let val = std.bytes.Bytes.new()
+            val.push_bytes(a.value.view_of())
+            return .Some(RawAttr { kind: a.kind, value: val.into_vec() })
+        }
+    }
+    .None
+}
+
+/// Decodes the first `XOR-MAPPED-ADDRESS` attribute in `m`, if present.
+pub fn Message.xor_mapped_address(m: Message) -> Option<SocketAddr> fails { Error } {
+    for a in m.attrs {
+        if a.kind == ATTR_XOR_MAPPED_ADDRESS {
+            return .Some(decode_xor_mapped_address(a.value.view_of(), m.transaction_id)?)
+        }
+    }
+    .None
+}
+
+/// Returns any comprehension-required attribute types (`kind < 0x8000`) present in `m`
+/// that are not in `known`.
+pub fn unknown_comprehension_required(m: Message, known: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for a in m.attrs {
+        if a.kind < 0x8000 {
+            let is_known = for k in known {
+                if k == a.kind { break true }
+            } else {
+                false
+            }
+            if !is_known {
+                out.push(a.kind)
+            }
+        }
+    }
+    out
+}
+
+/// Builds an `XOR-MAPPED-ADDRESS` attribute (RFC 8489 §14.2) for IPv4 or IPv6.
+pub fn xor_mapped_address_attr(addr: SocketAddr, transaction_id: [u8; 12]) -> RawAttr {
+    RawAttr {
+        kind: ATTR_XOR_MAPPED_ADDRESS,
+        value: encode_addr_value(addr, true, transaction_id),
+    }
+}
+
+/// Decodes an `XOR-MAPPED-ADDRESS` attribute value (RFC 8489 §14.2).
+pub fn decode_xor_mapped_address(val: [u8], transaction_id: [u8; 12]) -> SocketAddr fails { Error } {
+    decode_addr_value(val, true, transaction_id)?
+}
+
+/// Builds a `MAPPED-ADDRESS` (or `ALTERNATE-SERVER`) attribute (RFC 8489 §14.1).
+pub fn mapped_address_attr(kind: u16, addr: SocketAddr) -> RawAttr {
+    let zero_tid: [u8; 12] = [0; 12]
+    RawAttr {
+        kind,
+        value: encode_addr_value(addr, false, zero_tid),
+    }
+}
+
+/// Decodes a `MAPPED-ADDRESS` or `ALTERNATE-SERVER` attribute value (RFC 8489 §14.1).
+pub fn decode_mapped_address(val: [u8]) -> SocketAddr fails { Error } {
+    let zero_tid: [u8; 12] = [0; 12]
+    decode_addr_value(val, false, zero_tid)?
+}
+
+/// Builds a UTF-8 text attribute (e.g. `USERNAME`, `REALM`, `NONCE`, `SOFTWARE`).
+pub fn text_attr(kind: u16, text: str) -> RawAttr {
+    RawAttr { kind, value: std.bytes.of_str(text) }
+}
+
+/// Decodes a UTF-8 text attribute value.
+pub fn decode_text(val: [u8]) -> str fails { Error } {
+    try {
+        std.bytes.to_str(val)?
+    } catch {
+        std.Malformed { at } => fail Error { at, reason: "attribute text is not valid UTF-8" }
+    }
+}
+
+/// Builds an `ERROR-CODE` attribute (RFC 8489 §14.8). Code must have class 3..=6 and number 0..=99.
+pub fn error_code_attr(code: u16, reason: str) -> RawAttr fails { Error } {
+    let cls = code / 100
+    let num = code % 100
+    if cls < 3 || cls > 6 || num > 99 {
+        fail Error { at: 0, reason: "ERROR-CODE must be in 300..699" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(cls.to_u8())
+    out.push_byte(num.to_u8())
+    out.push_str(reason)
+    RawAttr { kind: ATTR_ERROR_CODE, value: out.into_vec() }
+}
+
+/// Decodes an `ERROR-CODE` attribute value (RFC 8489 §14.8).
+pub fn decode_error_code(val: [u8]) -> ErrorCode fails { Error } {
+    if val.len < 4 {
+        fail Error { at: 0, reason: "ERROR-CODE attribute shorter than 4 bytes" }
+    }
+    let cls = val[2].to_u16()
+    let num = val[3].to_u16()
+    if cls < 3 || cls > 6 || num > 99 {
+        fail Error { at: 2, reason: "invalid ERROR-CODE class or number" }
+    }
+    let reason = decode_text(val[4..val.len])?
+    ErrorCode { code: cls * 100 + num, reason }
+}
+
+/// Builds an `UNKNOWN-ATTRIBUTES` attribute (RFC 8489 §14.9).
+pub fn unknown_attributes_attr(kinds: [u16]) -> RawAttr {
+    let out = std.bytes.Bytes.new()
+    for k in kinds {
+        out.push_u16_be(k)
+    }
+    RawAttr { kind: ATTR_UNKNOWN_ATTRIBUTES, value: out.into_vec() }
+}
+
+/// Decodes an `UNKNOWN-ATTRIBUTES` attribute value (RFC 8489 §14.9).
+pub fn decode_unknown_attributes(val: [u8]) -> Vec<u16> fails { Error } {
+    if (val.len & 1) != 0 {
+        fail Error { at: val.len, reason: "UNKNOWN-ATTRIBUTES length must be a multiple of 2" }
+    }
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < val.len {
+        out.push(std.bytes.load_u16_be(val, i))
+        i += 2
+    }
+    out
+}
+
+/// Computes the RFC 8489 legacy long-term credential key `MD5(username ":" realm ":" password)`.
+/// Inputs are used as-is; no SASLprep/OpaqueString normalization is performed.
+pub fn long_term_key_md5(username: str, realm: str, password: str) -> [u8; 16] {
+    let b = std.bytes.Bytes.new()
+    b.push_str(username)
+    b.push_str(":")
+    b.push_str(realm)
+    b.push_str(":")
+    b.push_str(password)
+    let v = b.into_vec()
+    std.crypto.md5(v.view_of())
+}
+
+/// Computes the RFC 8489 SHA-256 long-term credential key `SHA-256(username ":" realm ":" password)`.
+/// Inputs are used as-is; no SASLprep/OpaqueString normalization is performed.
+pub fn long_term_key_sha256(username: str, realm: str, password: str) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_str(username)
+    b.push_str(":")
+    b.push_str(realm)
+    b.push_str(":")
+    b.push_str(password)
+    let v = b.into_vec()
+    std.crypto.sha256(v.view_of())
+}
+
+/// Appends a `MESSAGE-INTEGRITY` (HMAC-SHA1) attribute to an encoded STUN message,
+/// updating the header length field.
+pub fn append_message_integrity(bytes: [u8], key: [u8]) -> Vec<u8> fails { Error } {
+    validate_wire_frame(bytes)?
+    let old_body_len = bytes.len - HEADER_LEN
+    let new_body_len = old_body_len + 24
+    if new_body_len > 65535 {
+        fail Error { at: bytes.len, reason: "STUN message body exceeds 65535 bytes" }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes)
+    buf.put_u16_be(2, new_body_len.to_u16())
+    let prefix = buf.into_vec()
+    let mac = std.crypto.hmac_sha1(key, prefix.view_of())
+    let out = std.bytes.Bytes.from_vec(move prefix)
+    out.push_u16_be(ATTR_MESSAGE_INTEGRITY)
+    out.push_u16_be(20)
+    out.push_bytes(mac)
+    out.into_vec()
+}
+
+/// Verifies the `MESSAGE-INTEGRITY` (HMAC-SHA1) attribute directly against raw wire bytes
+/// (preserving original padding bytes and ignoring a trailing `FINGERPRINT`).
+pub fn verify_message_integrity(bytes: [u8], key: [u8]) -> bool fails { Error } {
+    let hit = find_wire_attr(bytes, ATTR_MESSAGE_INTEGRITY)?
+    if hit.vlen != 20 {
+        fail Error { at: hit.attr_start, reason: "MESSAGE-INTEGRITY attribute must be 20 bytes" }
+    }
+    let covered_body_len = (hit.attr_start - HEADER_LEN) + 24
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes[0..hit.attr_start])
+    buf.put_u16_be(2, covered_body_len.to_u16())
+    let prefix = buf.into_vec()
+    let mac = std.crypto.hmac_sha1(key, prefix.view_of())
+    ct_eq(mac, bytes[hit.val_start..hit.val_start + 20])
+}
+
+/// Appends a `MESSAGE-INTEGRITY-SHA256` (HMAC-SHA256) attribute to an encoded STUN message,
+/// updating the header length field.
+pub fn append_message_integrity_sha256(bytes: [u8], key: [u8]) -> Vec<u8> fails { Error } {
+    validate_wire_frame(bytes)?
+    let old_body_len = bytes.len - HEADER_LEN
+    let new_body_len = old_body_len + 36
+    if new_body_len > 65535 {
+        fail Error { at: bytes.len, reason: "STUN message body exceeds 65535 bytes" }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes)
+    buf.put_u16_be(2, new_body_len.to_u16())
+    let prefix = buf.into_vec()
+    let mac = std.crypto.hmac_sha256(key, prefix.view_of())
+    let out = std.bytes.Bytes.from_vec(move prefix)
+    out.push_u16_be(ATTR_MESSAGE_INTEGRITY_SHA256)
+    out.push_u16_be(32)
+    out.push_bytes(mac)
+    out.into_vec()
+}
+
+/// Verifies the `MESSAGE-INTEGRITY-SHA256` (HMAC-SHA256) attribute directly against raw wire bytes.
+pub fn verify_message_integrity_sha256(bytes: [u8], key: [u8]) -> bool fails { Error } {
+    let hit = find_wire_attr(bytes, ATTR_MESSAGE_INTEGRITY_SHA256)?
+    if hit.vlen != 32 {
+        fail Error { at: hit.attr_start, reason: "MESSAGE-INTEGRITY-SHA256 attribute must be 32 bytes" }
+    }
+    let covered_body_len = (hit.attr_start - HEADER_LEN) + 36
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes[0..hit.attr_start])
+    buf.put_u16_be(2, covered_body_len.to_u16())
+    let prefix = buf.into_vec()
+    let mac = std.crypto.hmac_sha256(key, prefix.view_of())
+    ct_eq(mac, bytes[hit.val_start..hit.val_start + 32])
+}
+
+/// Appends a `FINGERPRINT` (CRC-32 XOR `0x5354554E`) attribute to an encoded STUN message,
+/// updating the header length field.
+pub fn append_fingerprint(bytes: [u8]) -> Vec<u8> fails { Error } {
+    validate_wire_frame(bytes)?
+    let old_body_len = bytes.len - HEADER_LEN
+    let new_body_len = old_body_len + 8
+    if new_body_len > 65535 {
+        fail Error { at: bytes.len, reason: "STUN message body exceeds 65535 bytes" }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes)
+    buf.put_u16_be(2, new_body_len.to_u16())
+    let prefix = buf.into_vec()
+    let fp = crc32_ieee(prefix.view_of()) ^ FINGERPRINT_XOR
+    let out = std.bytes.Bytes.from_vec(move prefix)
+    out.push_u16_be(ATTR_FINGERPRINT)
+    out.push_u16_be(4)
+    out.push_u32_be(fp)
+    out.into_vec()
+}
+
+/// Verifies that the final attribute of `bytes` is a valid `FINGERPRINT` (CRC-32 XOR `0x5354554E`).
+pub fn verify_fingerprint(bytes: [u8]) -> bool fails { Error } {
+    validate_wire_frame(bytes)?
+    let n = bytes.len
+    if n < HEADER_LEN + 8 {
+        return false
+    }
+    let pos: u64 = HEADER_LEN
+    let last_start: u64 = HEADER_LEN
+    let last_kind: u16 = 0
+    let last_vlen: u64 = 0
+    while pos < n {
+        if n - pos < 4 {
+            fail Error { at: pos, reason: "truncated STUN attribute header" }
+        }
+        last_start = pos
+        last_kind = std.bytes.load_u16_be(bytes, pos)
+        last_vlen = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
+        let padded = last_vlen + ((4 - (last_vlen & 3)) & 3)
+        if n - (pos + 4) < padded {
+            fail Error { at: pos, reason: "truncated STUN attribute value" }
+        }
+        pos = pos + 4 + padded
+    }
+    if last_kind != ATTR_FINGERPRINT || last_vlen != 4 || last_start + 8 != n {
+        return false
+    }
+    let expected = crc32_ieee(bytes[0..last_start]) ^ FINGERPRINT_XOR
+    let actual = std.bytes.load_u32_be(bytes, last_start + 4)
+    expected == actual
+}
+
+// --- Internal helpers ---
+
+@derive(Copy)
+priv struct WireAttrHit { attr_start: u64, val_start: u64, vlen: u64 }
+
+priv fn validate_wire_frame(bytes: [u8]) -> () fails { Error } {
+    let n = bytes.len
+    if n < HEADER_LEN {
+        fail Error { at: 0, reason: "STUN message shorter than 20-byte header" }
+    }
+    let raw_type = std.bytes.load_u16_be(bytes, 0)
+    if (raw_type & 0xC000) != 0 {
+        fail Error { at: 0, reason: "top two bits of STUN message type must be zero" }
+    }
+    let msg_len = std.bytes.load_u16_be(bytes, 2).to_u64()
+    if (msg_len & 3) != 0 {
+        fail Error { at: 2, reason: "STUN message length must be a multiple of 4" }
+    }
+    if std.bytes.load_u32_be(bytes, 4) != MAGIC_COOKIE {
+        fail Error { at: 4, reason: "invalid STUN magic cookie" }
+    }
+    if n != HEADER_LEN + msg_len {
+        fail Error { at: 2, reason: "STUN header length does not match byte length" }
+    }
+}
+
+priv fn find_wire_attr(bytes: [u8], target: u16) -> WireAttrHit fails { Error } {
+    validate_wire_frame(bytes)?
+    let n = bytes.len
+    let pos: u64 = HEADER_LEN
+    while pos < n {
+        if n - pos < 4 {
+            fail Error { at: pos, reason: "truncated STUN attribute header" }
+        }
+        let kind = std.bytes.load_u16_be(bytes, pos)
+        let vlen = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
+        let vstart = pos + 4
+        let padded = vlen + ((4 - (vlen & 3)) & 3)
+        if n - vstart < padded {
+            fail Error { at: pos, reason: "truncated STUN attribute value" }
+        }
+        if kind == target {
+            return WireAttrHit { attr_start: pos, val_start: vstart, vlen }
+        }
+        pos = vstart + padded
+    }
+    fail Error { at: 0, reason: "required integrity attribute not found" }
+}
+
+priv fn encode_addr_value(addr: SocketAddr, do_xor: bool, tid: [u8; 12]) -> Vec<u8> {
+    let cookie: [u8; 4] = [0x21, 0x12, 0xA4, 0x42]
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    match addr.ip {
+        .V4(ip) => {
+            out.push_byte(1)
+            let port = if do_xor { addr.port ^ 0x2112 } else { addr.port }
+            out.push_u16_be(port)
+            let i: u64 = 0
+            while i < 4 {
+                out.push_byte(if do_xor { ip[i] ^ cookie[i] } else { ip[i] })
+                i += 1
+            }
+        }
+        .V6(ip) => {
+            out.push_byte(2)
+            let port = if do_xor { addr.port ^ 0x2112 } else { addr.port }
+            out.push_u16_be(port)
+            let i: u64 = 0
+            while i < 4 {
+                out.push_byte(if do_xor { ip[i] ^ cookie[i] } else { ip[i] })
+                i += 1
+            }
+            let j: u64 = 0
+            while j < 12 {
+                out.push_byte(if do_xor { ip[4 + j] ^ tid[j] } else { ip[4 + j] })
+                j += 1
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn decode_addr_value(val: [u8], do_xor: bool, tid: [u8; 12]) -> SocketAddr fails { Error } {
+    let cookie: [u8; 4] = [0x21, 0x12, 0xA4, 0x42]
+    if val.len < 4 {
+        fail Error { at: 0, reason: "address attribute shorter than 4 bytes" }
+    }
+    let family = val[1]
+    let raw_port = std.bytes.load_u16_be(val, 2)
+    let port = if do_xor { raw_port ^ 0x2112 } else { raw_port }
+    if family == 1 {
+        if val.len != 8 {
+            fail Error { at: 0, reason: "IPv4 address attribute must be 8 bytes" }
+        }
+        let ip: [u8; 4] = [0; 4]
+        let i: u64 = 0
+        while i < 4 {
+            ip[i] = if do_xor { val[4 + i] ^ cookie[i] } else { val[4 + i] }
+            i += 1
+        }
+        return SocketAddr { ip: .V4(ip), port }
+    }
+    if family == 2 {
+        if val.len != 20 {
+            fail Error { at: 0, reason: "IPv6 address attribute must be 20 bytes" }
+        }
+        let ip: [u8; 16] = [0; 16]
+        let i: u64 = 0
+        while i < 4 {
+            ip[i] = if do_xor { val[4 + i] ^ cookie[i] } else { val[4 + i] }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < 12 {
+            ip[4 + j] = if do_xor { val[8 + j] ^ tid[j] } else { val[8 + j] }
+            j += 1
+        }
+        return SocketAddr { ip: .V6(ip), port }
+    }
+    fail Error { at: 1, reason: "unknown STUN address family" }
+}
+
+priv fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len {
+        diff = diff | (a[i] ^ b[i])
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    let i: u64 = 0
+    while i < data.len {
+        crc = crc ^ data[i].to_u32()
+        let b: u8 = 0
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            b += 1
+        }
+        i += 1
+    }
+    crc ^ 0xFFFFFFFF
+}

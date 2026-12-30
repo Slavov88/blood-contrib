@@ -1,0 +1,78 @@
+namespace glob.tests
+
+test "basic wildcards, separators, and empty input" {
+    assert (glob.matches("", "")?)
+    assert !(glob.matches("", "a")?)
+    assert (glob.matches("*", "")?)
+    assert (glob.matches("*", "hello.txt")?)
+    assert !(glob.matches("*", "a/b.txt")?)
+    assert (glob.matches("a/*/c", "a/b/c")?)
+    assert !(glob.matches("a/*/c", "a/b/d/c")?)
+    assert (glob.matches("?.txt", "a.txt")?)
+    assert !(glob.matches("?.txt", "ab.txt")?)
+    assert !(glob.matches("?", "/")?)
+}
+
+test "doublestar path segments" {
+    assert (glob.matches("**", "")?)
+    assert (glob.matches("**", "a/b/c.txt")?)
+    assert (glob.matches("**/*.blood", "main.blood")?)
+    assert (glob.matches("**/*.blood", "src/main.blood")?)
+    assert (glob.matches("**/*.blood", "a/b/c/main.blood")?)
+    assert !(glob.matches("**/*.blood", "a/b/c/main.rs")?)
+    assert (glob.matches("src/**/test.blood", "src/test.blood")?)
+    assert (glob.matches("src/**/test.blood", "src/a/test.blood")?)
+    assert (glob.matches("src/**/test.blood", "src/a/b/test.blood")?)
+    assert (glob.matches("src/**/test.blood", "src/ax/test.blood")?)
+    assert !(glob.matches("src/**/test.blood", "src/axtest.blood")?)
+    assert (glob.matches("src/**", "src")?)
+    assert (glob.matches("src/**", "src/")?)
+    assert (glob.matches("src/**", "src/a/b.blood")?)
+    assert !(glob.matches("src/**", "src2/a.blood")?)
+}
+
+test "character classes, negation, escapes, and unicode" {
+    assert (glob.matches("[a-z][0-9].txt", "k7.txt")?)
+    assert !(glob.matches("[a-z][0-9].txt", "K7.txt")?)
+    assert (glob.matches("[!0-9]*.txt", "abc.txt")?)
+    assert !(glob.matches("[!0-9]*.txt", "1abc.txt")?)
+    assert (glob.matches("[^a-c]", "d")?)
+    assert (glob.matches("[]a]", "]")?)
+    assert (glob.matches("[]a]", "a")?)
+    assert (glob.matches("[a-]", "-")?)
+    assert (glob.matches("a\\*b\\?c\\[d\\]", "a*b?c[d]")?)
+    assert (glob.matches("caf?/日本語/*", "café/日本語/🚀.txt")?)
+}
+
+test "options: case sensitivity, literal separator, leading dot" {
+    let ci = glob.Options { case_sensitive: false, literal_separator: true, match_leading_dot: true }
+    assert (glob.matches_with("*.TXT", "readme.txt", ci)?)
+    assert (glob.matches_with("SRC/**/*.BLOOD", "src/a/main.blood", ci)?)
+
+    let no_sep = glob.Options { case_sensitive: true, literal_separator: false, match_leading_dot: true }
+    assert (glob.matches_with("*", "a/b/c", no_sep)?)
+    assert (glob.matches_with("a?c", "a/c", no_sep)?)
+
+    let no_dot = glob.Options { case_sensitive: true, literal_separator: true, match_leading_dot: false }
+    assert !(glob.matches_with("*", ".gitignore", no_dot)?)
+    assert !(glob.matches_with("*.txt", ".hidden.txt", no_dot)?)
+    assert (glob.matches_with(".*", ".gitignore", no_dot)?)
+    assert !(glob.matches_with("src/**/*.blood", "src/.secret/a.blood", no_dot)?)
+    assert (glob.matches_with("src/**/*.blood", "src/app/a.blood", no_dot)?)
+}
+
+test "worst-case repeated wildcards finish without exponential backtracking" {
+    let pat = glob.compile("a*a*a*a*a*a*a*a*a*a*b")?
+    let text = std.text.repeat("a", 100)
+    assert !pat.matches(text)
+    assert pat.matches("${text}b")
+}
+
+test "malformed patterns return errors without trapping" {
+    assert (try glob.compile("[abc")) is .Err(_)
+    assert (try glob.compile("[")) is .Err(_)
+    assert (try glob.compile("[]")) is .Err(_)
+    assert (try glob.compile("[z-a]")) is .Err(_)
+    assert (try glob.compile("abc\\")) is .Err(_)
+    assert (try glob.compile("[\\")) is .Err(_)
+}

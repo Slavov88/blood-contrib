@@ -1,0 +1,5 @@
+/// Encodes and decodes STUN messages (RFC 8489) for IPv4 and IPv6.
+Package {
+    name: "stun"
+    caps: []
+}

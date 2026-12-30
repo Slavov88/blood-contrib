@@ -1,0 +1,352 @@
+namespace glob
+
+/// Why a glob pattern could not be compiled, and the 0-based character index where the problem starts.
+@derive(Eq, Show)
+pub struct Error { pub at: u64, pub reason: str }
+
+/// Options controlling how a glob pattern matches paths.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// When `false`, ASCII letters (`A-Z`, `a-z`) are matched case-insensitively.
+    pub case_sensitive: bool,
+    /// When `true`, `*`, `?`, and `[...]` do not match `'/'`.
+    pub literal_separator: bool,
+    /// When `false`, `*`, `?`, and `[...]` do not match a leading `'.'` at the start of a path segment.
+    pub match_leading_dot: bool,
+}
+
+/// Default matching options: case-sensitive, `/` is a literal separator, leading `.` matches.
+pub fn default_options() -> Options {
+    Options {
+        case_sensitive: true,
+        literal_separator: true,
+        match_leading_dot: true,
+    }
+}
+
+/// A compiled glob pattern backed by a linear-state iterative DP matcher (no exponential backtracking).
+pub struct Pattern {
+    priv tokens: Vec<Token>,
+    priv options: Options,
+}
+
+/// Compiles `pattern` with `default_options()`.
+pub fn compile(pattern: str) -> Pattern fails { Error } {
+    compile_with(pattern, default_options())?
+}
+
+/// Compiles `pattern` with custom `Options`.
+pub fn compile_with(pattern: str, options: Options) -> Pattern fails { Error } {
+    let chars: Vec<u32> = []
+    for c: u32 in std.text.chars(pattern) {
+        chars.push(c)
+    }
+    let tokens: Vec<Token> = []
+    let n = chars.len()
+    let i: u64 = 0
+    while i < n {
+        let c = chars[i]
+        if c == 92 { // '\'
+            if i + 1 >= n {
+                fail Error { at: i, reason: "trailing backslash in pattern" }
+            }
+            tokens.push(.Lit(chars[i + 1]))
+            i += 2
+            continue
+        }
+        if c == 63 { // '?'
+            tokens.push(.Any)
+            i += 1
+            continue
+        }
+        if c == 42 { // '*'
+            if i + 1 < n && chars[i + 1] == 42 {
+                let at_seg_start = i == 0 || chars[i - 1] == 47
+                let after = i + 2
+                let at_seg_end = after == n || chars[after] == 47
+                if at_seg_start && at_seg_end {
+                    if after < n && chars[after] == 47 {
+                        // "**/" matches zero or more complete directory segments
+                        tokens.push(.GlobStarSlash)
+                        i = after + 1
+                        continue
+                    }
+                    // Trailing "/**" collapses the preceding literal '/' into SlashGlobStar
+                    if i > 0 && chars[i - 1] == 47 && tokens.len() > 0 && (tokens[tokens.len() - 1] is .Lit(47)) {
+                        let last = tokens.len() - 1
+                        tokens[last] = .SlashGlobStar
+                        i = after
+                        continue
+                    }
+                    tokens.push(.GlobStar)
+                    i = after
+                    continue
+                }
+            }
+            // Collapse consecutive '*' into one Star token
+            if tokens.len() == 0 || !(tokens[tokens.len() - 1] is .Star) {
+                tokens.push(.Star)
+            }
+            i += 1
+            continue
+        }
+        if c == 91 { // '['
+            let parsed = parse_class(chars.view_of(), i)?
+            tokens.push(.Class { negated: parsed.negated, items: parsed.items })
+            i = parsed.next
+            continue
+        }
+        tokens.push(.Lit(c))
+        i += 1
+    }
+    Pattern { tokens, options }
+}
+
+/// Returns `true` if `path` matches the compiled pattern `p`.
+pub fn Pattern.matches(p: Pattern, path: str) -> bool {
+    let chars: Vec<u32> = []
+    for c: u32 in std.text.chars(path) {
+        chars.push(c)
+    }
+    let m = chars.len()
+    let dp: Vec<bool> = []
+    let next: Vec<bool> = []
+    let i: u64 = 0
+    while i <= m {
+        dp.push(false)
+        next.push(false)
+        i += 1
+    }
+    dp[0] = true
+
+    let opts = p.options
+    let cs = opts.case_sensitive
+    let lit_sep = opts.literal_separator
+    let dot = opts.match_leading_dot
+    let cv: [u32] = chars.view_of()
+
+    for tok in p.tokens {
+        let j: u64 = 0
+        while j <= m {
+            next[j] = false
+            j += 1
+        }
+        match tok {
+            .Lit(ch) => {
+                let k: u64 = 0
+                while k < m {
+                    if dp[k] && char_eq(cv[k], ch, cs) {
+                        next[k + 1] = true
+                    }
+                    k += 1
+                }
+            }
+            .Any => {
+                let k: u64 = 0
+                while k < m {
+                    if dp[k] && allow_wild(cv, k, lit_sep, dot) {
+                        next[k + 1] = true
+                    }
+                    k += 1
+                }
+            }
+            .Class { negated, items } => {
+                let k: u64 = 0
+                while k < m {
+                    if dp[k]
+                        && (!lit_sep || cv[k] != 47)
+                        && (dot || !is_leading_dot(cv, k))
+                        && match_class(cv[k], items.view_of(), negated, cs)
+                    {
+                        next[k + 1] = true
+                    }
+                    k += 1
+                }
+            }
+            .Star => {
+                let k: u64 = 0
+                while k <= m {
+                    if dp[k] { next[k] = true }
+                    k += 1
+                }
+                k = 0
+                while k < m {
+                    if next[k] && allow_wild(cv, k, lit_sep, dot) {
+                        next[k + 1] = true
+                    }
+                    k += 1
+                }
+            }
+            .GlobStar => {
+                let active = false
+                let k: u64 = 0
+                while k <= m {
+                    if dp[k] { active = true }
+                    if active { next[k] = true }
+                    if active && !dot && k < m && cv[k] == 46 && (k == 0 || cv[k - 1] == 47) {
+                        active = false
+                    }
+                    k += 1
+                }
+            }
+            .GlobStarSlash => {
+                let seg_ok = false
+                let k: u64 = 0
+                while k <= m {
+                    if dp[k] {
+                        next[k] = true
+                        seg_ok = true
+                    }
+                    if seg_ok && k > 0 && cv[k - 1] == 47 {
+                        next[k] = true
+                    }
+                    if seg_ok && !dot && k < m && cv[k] == 46 && (k == 0 || cv[k - 1] == 47) {
+                        seg_ok = false
+                    }
+                    k += 1
+                }
+            }
+            .SlashGlobStar => {
+                let active = false
+                let k: u64 = 0
+                while k <= m {
+                    if dp[k] {
+                        next[k] = true
+                    }
+                    if active {
+                        next[k] = true
+                    }
+                    if k < m {
+                        if dp[k] && cv[k] == 47 {
+                            active = true
+                        }
+                        if active && !dot && cv[k] == 46 && (k == 0 || cv[k - 1] == 47) {
+                            active = false
+                        }
+                    }
+                    k += 1
+                }
+            }
+        }
+        let k: u64 = 0
+        while k <= m {
+            dp[k] = next[k]
+            k += 1
+        }
+    }
+    dp[m]
+}
+
+/// Compiles `pattern` with `default_options()` and checks whether it matches `path`.
+pub fn matches(pattern: str, path: str) -> bool fails { Error } {
+    compile(pattern)?.matches(path)
+}
+
+/// Compiles `pattern` with `options` and checks whether it matches `path`.
+pub fn matches_with(pattern: str, path: str, options: Options) -> bool fails { Error } {
+    compile_with(pattern, options)?.matches(path)
+}
+
+// --- Internal types and helpers ---
+
+@derive(Copy)
+priv struct CharRange { lo: u32, hi: u32 }
+
+priv enum Token {
+    Lit(u32),
+    Any,
+    Star,
+    GlobStar,
+    GlobStarSlash,
+    SlashGlobStar,
+    Class { negated: bool, items: Vec<CharRange> },
+}
+
+priv struct ParsedClass { negated: bool, items: Vec<CharRange>, next: u64 }
+
+priv fn lower_ascii(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn char_eq(a: u32, b: u32, case_sensitive: bool) -> bool {
+    if case_sensitive { a == b } else { lower_ascii(a) == lower_ascii(b) }
+}
+
+priv fn is_leading_dot(chars: [u32], idx: u64) -> bool {
+    chars[idx] == 46 && (idx == 0 || chars[idx - 1] == 47)
+}
+
+priv fn allow_wild(chars: [u32], idx: u64, lit_sep: bool, match_dot: bool) -> bool {
+    if lit_sep && chars[idx] == 47 { return false }
+    if !match_dot && is_leading_dot(chars, idx) { return false }
+    true
+}
+
+priv fn match_class(ch: u32, items: [CharRange], negated: bool, cs: bool) -> bool {
+    let target = if cs { ch } else { lower_ascii(ch) }
+    let hit = for r in items {
+        if cs {
+            if target >= r.lo && target <= r.hi { break true }
+        } else {
+            let lo = lower_ascii(r.lo)
+            let hi = lower_ascii(r.hi)
+            if target >= lo && target <= hi { break true }
+            // Handle ASCII ranges spanning across 'Z'..'a' (e.g., [Y-b])
+            if r.lo <= 90 && r.hi >= 97 && ((target >= lower_ascii(r.lo) && target <= 122) || (target >= 97 && target <= lower_ascii(r.hi))) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if negated { !hit } else { hit }
+}
+
+priv fn parse_class(chars: [u32], start: u64) -> ParsedClass fails { Error } {
+    let n = chars.len()
+    let i = start + 1
+    let negated = false
+    if i < n && (chars[i] == 33 || chars[i] == 94) { // '!' or '^'
+        negated = true
+        i += 1
+    }
+    let items: Vec<CharRange> = []
+    let first = true
+    while i < n {
+        let c = chars[i]
+        if c == 93 && !first { // ']'
+            return ParsedClass { negated, items, next: i + 1 }
+        }
+        first = false
+        let lo = c
+        if c == 92 { // '\'
+            if i + 1 >= n {
+                fail Error { at: i, reason: "trailing backslash in character class" }
+            }
+            lo = chars[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+        if i + 1 < n && chars[i] == 45 && chars[i + 1] != 93 { // '-' not followed by ']'
+            i += 1
+            let hi = chars[i]
+            if hi == 92 {
+                if i + 1 >= n {
+                    fail Error { at: i, reason: "trailing backslash in character class" }
+                }
+                hi = chars[i + 1]
+                i += 2
+            } else {
+                i += 1
+            }
+            if hi < lo {
+                fail Error { at: i, reason: "reversed range in character class" }
+            }
+            items.push(CharRange { lo, hi })
+        } else {
+            items.push(CharRange { lo, hi: lo })
+        }
+    }
+    fail Error { at: start, reason: "unclosed character class" }
+}

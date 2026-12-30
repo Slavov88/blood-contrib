@@ -1,0 +1,713 @@
+namespace multipart
+
+/// Why a multipart body or header could not be parsed or encoded, and the byte offset where the problem starts.
+@derive(Eq, Show)
+pub struct Error { pub at: u64, pub reason: str }
+
+/// Resource limits enforced while parsing a `multipart/form-data` body.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_parts: u64,
+    pub max_headers_per_part: u64,
+    pub max_header_bytes: u64,
+    pub max_part_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+/// A single header line inside a part.
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+/// A parsed or outgoing form part.
+@derive(Eq, Show)
+pub struct Part {
+    pub name: str,
+    pub filename: Option<str>,
+    pub content_type: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+/// A parsed `multipart/form-data` body.
+@derive(Eq, Show)
+pub struct Form { pub parts: Vec<Part> }
+
+/// Conservative default limits for untrusted form uploads:
+/// 64 parts, 32 headers/part, 8 KiB header block/part, 10 MiB/part, 32 MiB total.
+pub fn default_limits() -> Limits {
+    Limits {
+        max_parts: 64,
+        max_headers_per_part: 32,
+        max_header_bytes: 8192,
+        max_part_bytes: 10485760,
+        max_total_bytes: 33554432,
+    }
+}
+
+/// Extracts and validates the `boundary` parameter from a `multipart/form-data` `Content-Type` header.
+pub fn boundary_from_content_type(header: str) -> str fails { Error } {
+    let n = header.len()
+    let semi = find_byte_str(header, 0, 59)
+    let media_end = if semi < n { semi } else { n }
+    let media = trim_ows_str(header[0..media_end])
+    if !eq_ascii_ci(media, "multipart/form-data") {
+        fail Error { at: 0, reason: "content-type must be multipart/form-data" }
+    }
+    let found: Option<str> = .None
+    let pos = if semi < n { semi + 1 } else { n }
+    while pos < n {
+        let p = read_param(header, pos)?
+        pos = p.next
+        if p.name == "" { continue }
+        if eq_ascii_ci(p.name, "boundary") {
+            if found is .Some(_) {
+                fail Error { at: p.at, reason: "duplicate boundary parameter" }
+            }
+            validate_boundary(p.value, p.at)?
+            found = .Some(p.value)
+        }
+    }
+    match found {
+        .Some(b) => b
+        .None => fail Error { at: 0, reason: "missing boundary parameter" }
+    }
+}
+
+/// Parses a `multipart/form-data` body using `default_limits()`.
+pub fn parse(content_type: str, body: [u8]) -> Form fails { Error } {
+    parse_with_limits(content_type, body, default_limits())?
+}
+
+/// Parses a `multipart/form-data` body using caller-supplied `Limits`.
+pub fn parse_with_limits(content_type: str, body: [u8], limits: Limits) -> Form fails { Error } {
+    let boundary = boundary_from_content_type(content_type)?
+    parse_with_boundary(boundary, body, limits)?
+}
+
+/// Parses a `multipart/form-data` body when the boundary string is already known.
+pub fn parse_with_boundary(boundary: str, body: [u8], limits: Limits) -> Form fails { Error } {
+    validate_boundary(boundary, 0)?
+    let n = body.len
+    if n > limits.max_total_bytes {
+        fail Error { at: limits.max_total_bytes, reason: "body exceeds max_total_bytes" }
+    }
+    let first = find_first_delimiter(body, boundary)?
+    let parts: Vec<Part> = []
+    if first.closing {
+        return Form { parts }
+    }
+    let pos = first.after
+    loop {
+        if parts.len() >= limits.max_parts {
+            fail Error { at: pos, reason: "too many parts" }
+        }
+        let hdr_end = find_header_end(body, pos, limits.max_header_bytes)?
+        let parsed = parse_part_headers(body, pos, hdr_end.end, limits.max_headers_per_part)?
+        let body_start = hdr_end.after
+        let next = find_next_delimiter(body, body_start, boundary)?
+        let part_len = next.delim_start - body_start
+        if part_len > limits.max_part_bytes {
+            fail Error { at: body_start, reason: "part body exceeds max_part_bytes" }
+        }
+        let part_body = copy_slice_to_vec(body, body_start, next.delim_start)
+        parts.push(Part {
+            name: parsed.name,
+            filename: parsed.filename,
+            content_type: parsed.content_type,
+            headers: parsed.headers,
+            body: part_body,
+        })
+        if next.closing { break }
+        pos = next.after
+    }
+    Form { parts }
+}
+
+/// Encodes `parts` into a canonical RFC 7578 `multipart/form-data` body.
+/// Fails if `boundary` is invalid, a header contains control characters that break framing,
+/// or a part body contains `\r\n--<boundary>`.
+pub fn encode(boundary: str, parts: Vec<Part>) -> Vec<u8> fails { Error } {
+    validate_boundary(boundary, 0)?
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        check_no_crlf(p.name, 0, "part name contains invalid character")?
+        if p.filename is .Some(fn_str) {
+            check_no_crlf(fn_str, 0, "filename contains invalid character")?
+        }
+        if p.content_type != "" {
+            check_no_crlf(p.content_type, 0, "content-type contains invalid character")?
+        }
+        if contains_delimiter(p.body.view_of(), boundary) {
+            fail Error { at: 0, reason: "part body contains the multipart boundary" }
+        }
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        push_quoted_escaped(mut out, p.name)
+        out.push_str("\"")
+        if p.filename is .Some(fn_str) {
+            out.push_str("; filename=\"")
+            push_quoted_escaped(mut out, fn_str)
+            out.push_str("\"")
+        }
+        out.push_str("\r\n")
+        if p.content_type != "" {
+            out.push_str("Content-Type: ")
+            out.push_str(p.content_type)
+            out.push_str("\r\n")
+        }
+        for h in p.headers {
+            if !is_valid_header_name(h.name) {
+                fail Error { at: 0, reason: "invalid header name" }
+            }
+            check_no_crlf(h.value, 0, "header value contains invalid character")?
+            if eq_ascii_ci(h.name, "content-disposition") || eq_ascii_ci(h.name, "content-type") {
+                continue
+            }
+            out.push_str(h.name)
+            out.push_str(": ")
+            out.push_str(h.value)
+            out.push_str("\r\n")
+        }
+        out.push_str("\r\n")
+        out.push_bytes(p.body.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    out.into_vec()
+}
+
+/// Decodes a part's body as UTF-8 text.
+pub fn Part.text(p: Part) -> str fails { Error } {
+    try {
+        std.bytes.to_str(p.body.view_of())?
+    } catch {
+        std.Malformed { at } => fail Error { at, reason: "part body is not valid UTF-8" }
+    }
+}
+
+/// Returns the first header value matching `name` (ASCII case-insensitive), if present.
+pub fn Part.header(p: Part, name: str) -> Option<str> {
+    for h in p.headers {
+        if eq_ascii_ci(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// Returns a copy of the first part with field name `name`, if present.
+pub fn Form.get(f: Form, name: str) -> Option<Part> {
+    for p in f.parts {
+        if p.name == name { return .Some(clone_part(p)) }
+    }
+    .None
+}
+
+/// Returns copies of every part with field name `name`, in wire order.
+pub fn Form.get_all(f: Form, name: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in f.parts {
+        if p.name == name { out.push(clone_part(p)) }
+    }
+    out
+}
+
+/// Returns the UTF-8 text body of the first part named `name`, or `.None` if absent.
+pub fn Form.text(f: Form, name: str) -> Option<str> fails { Error } {
+    for p in f.parts {
+        if p.name == name { return .Some(p.text()?) }
+    }
+    .None
+}
+
+// --- Internal structs ---
+
+priv struct Param { name: str, value: str, at: u64, next: u64 }
+@derive(Copy)
+priv struct DelimHit { delim_start: u64, after: u64, closing: bool }
+@derive(Copy)
+priv struct HeaderEnd { end: u64, after: u64 }
+priv struct ParsedHeaders { name: str, filename: Option<str>, content_type: str, headers: Vec<Header> }
+
+// --- Boundary and parameter parsing ---
+
+priv fn validate_boundary(b: str, at: u64) -> () fails { Error } {
+    let n = b.len()
+    if n == 0 || n > 70 {
+        fail Error { at, reason: "boundary length must be between 1 and 70 bytes" }
+    }
+    if b.byte(n - 1) == 32 {
+        fail Error { at, reason: "boundary must not end with a space" }
+    }
+    let i: u64 = 0
+    while i < n {
+        if !is_bchar(b.byte(i)) {
+            fail Error { at: at + i, reason: "boundary contains an invalid character" }
+        }
+        i += 1
+    }
+}
+
+// RFC 2046 §5.1.1 bcharsnospace plus space
+priv fn is_bchar(c: u8) -> bool {
+    (c >= 48 && c <= 57)
+        || (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || c == 32 || c == 39 || c == 40 || c == 41 || c == 43
+        || c == 95 || c == 44 || c == 45 || c == 46 || c == 47
+        || c == 58 || c == 61 || c == 63
+}
+
+priv fn is_ows(c: u8) -> bool { c == 32 || c == 9 }
+
+priv fn is_token_char(c: u8) -> bool {
+    (c >= 48 && c <= 57)
+        || (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || c == 33 || c == 35 || c == 36 || c == 37 || c == 38
+        || c == 39 || c == 42 || c == 43 || c == 45 || c == 46
+        || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+priv fn is_valid_header_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        if !is_token_char(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn check_no_crlf(s: str, at: u64, msg: str) -> () fails { Error } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 13 || c == 10 || c == 0 {
+            fail Error { at: at + i, reason: msg.clone() }
+        }
+        i += 1
+    }
+}
+
+priv fn to_lower_ascii(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0
+    while i < n {
+        if to_lower_ascii(a.byte(i)) != to_lower_ascii(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn trim_ows_str(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_ows(s.byte(a)) { a += 1 }
+    while b > a && is_ows(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+priv fn find_byte_str(s: str, from: u64, target: u8) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == target { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn read_param(s: str, start: u64) -> Param fails { Error } {
+    let n = s.len()
+    let i = start
+    while i < n && is_ows(s.byte(i)) { i += 1 }
+    if i >= n { return Param { name: "", value: "", at: i, next: n } }
+    if s.byte(i) == 59 { return Param { name: "", value: "", at: i, next: i + 1 } }
+    let name_start = i
+    while i < n && is_token_char(s.byte(i)) { i += 1 }
+    if i == name_start {
+        fail Error { at: i, reason: "expected parameter name" }
+    }
+    let name = s[name_start..i].clone()
+    while i < n && is_ows(s.byte(i)) { i += 1 }
+    if i >= n || s.byte(i) != 61 {
+        fail Error { at: i, reason: "expected '=' after parameter name" }
+    }
+    i += 1
+    while i < n && is_ows(s.byte(i)) { i += 1 }
+    if i >= n {
+        fail Error { at: i, reason: "missing parameter value" }
+    }
+    let val_at = i
+    let value = ""
+    if s.byte(i) == 34 {
+        let out = std.bytes.Bytes.new()
+        i += 1
+        let closed = false
+        while i < n {
+            let c = s.byte(i)
+            if c == 34 {
+                i += 1
+                closed = true
+                break
+            }
+            if c == 92 {
+                if i + 1 >= n {
+                    fail Error { at: i, reason: "unterminated escape in quoted parameter" }
+                }
+                out.push_byte(s.byte(i + 1))
+                i += 2
+                continue
+            }
+            out.push_byte(c)
+            i += 1
+        }
+        if !closed {
+            fail Error { at: val_at, reason: "unclosed quoted parameter value" }
+        }
+        value = try {
+            std.bytes.to_str(out.into_vec().view_of())?
+        } catch {
+            std.Malformed { at } => fail Error { at: val_at + at, reason: "quoted parameter is not valid UTF-8" }
+        }
+        while i < n && is_ows(s.byte(i)) { i += 1 }
+        if i < n && s.byte(i) != 59 {
+            fail Error { at: i, reason: "unexpected character after quoted parameter" }
+        }
+    } else {
+        let vstart = i
+        while i < n && s.byte(i) != 59 {
+            if !is_token_char(s.byte(i)) && !is_ows(s.byte(i)) {
+                fail Error { at: i, reason: "invalid character in unquoted parameter value" }
+            }
+            i += 1
+        }
+        let vend = i
+        while vend > vstart && is_ows(s.byte(vend - 1)) { vend -= 1 }
+        if vend == vstart {
+            fail Error { at: vstart, reason: "empty parameter value" }
+        }
+        value = s[vstart..vend].clone()
+        // Reject interior whitespace inside unquoted token values
+        let k = vstart
+        while k < vend {
+            if is_ows(s.byte(k)) {
+                fail Error { at: k, reason: "unquoted parameter value contains whitespace" }
+            }
+            k += 1
+        }
+    }
+    let next = if i < n && s.byte(i) == 59 { i + 1 } else { i }
+    Param { name, value, at: name_start, next }
+}
+
+// Decodes RFC 5987 ext-value for UTF-8 only: UTF-8'<lang>'<pct-encoded>
+priv fn decode_ext_utf8(v: str, at: u64) -> str fails { Error } {
+    let q1 = find_byte_str(v, 0, 39)
+    if q1 >= v.len() {
+        fail Error { at, reason: "invalid RFC 5987 filename* syntax" }
+    }
+    let charset = v[0..q1]
+    if !eq_ascii_ci(charset, "utf-8") {
+        fail Error { at, reason: "only UTF-8 is supported in filename*" }
+    }
+    let q2 = find_byte_str(v, q1 + 1, 39)
+    if q2 >= v.len() {
+        fail Error { at, reason: "invalid RFC 5987 filename* syntax" }
+    }
+    let raw = v[q2 + 1..v.len()]
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw.byte(i)
+        if c == 37 {
+            if i + 2 >= n {
+                fail Error { at: at + q2 + 1 + i, reason: "incomplete percent-escape in filename*" }
+            }
+            let hi = hex_val(raw.byte(i + 1))
+            let lo = hex_val(raw.byte(i + 2))
+            if hi >= 16 || lo >= 16 {
+                fail Error { at: at + q2 + 1 + i, reason: "invalid percent-escape in filename*" }
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    try {
+        std.bytes.to_str(out.into_vec().view_of())?
+    } catch {
+        std.Malformed { at: bad } => fail Error { at: at + bad, reason: "filename* is not valid UTF-8" }
+    }
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    255
+}
+
+// --- Delimiter scanning ---
+
+priv fn matches_bytes(body: [u8], at: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if at + plen > body.len { return false }
+    let i: u64 = 0
+    while i < plen {
+        if body[at + i] != pat.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn check_after_delimiter(body: [u8], after_b: u64) -> Option<(u64, bool)> {
+    let n = body.len
+    if after_b + 2 <= n && body[after_b] == 45 && body[after_b + 1] == 45 {
+        return .Some((after_b + 2, true))
+    }
+    let j = after_b
+    while j < n && is_ows(body[j]) { j += 1 }
+    if j + 2 <= n && body[j] == 13 && body[j + 1] == 10 {
+        return .Some((j + 2, false))
+    }
+    .None
+}
+
+priv fn find_first_delimiter(body: [u8], boundary: str) -> DelimHit fails { Error } {
+    let n = body.len
+    let blen = boundary.len()
+    let dlen = 2 + blen
+    // Check offset 0 first (no preamble)
+    if n >= dlen && body[0] == 45 && body[1] == 45 && matches_bytes(body, 2, boundary) {
+        if check_after_delimiter(body, dlen) is .Some((after, closing)) {
+            return DelimHit { delim_start: 0, after, closing }
+        }
+    }
+    // Otherwise search for "\r\n--" + boundary (preamble before delimiter)
+    let i: u64 = 0
+    while i + 4 + blen <= n {
+        if body[i] == 13 && body[i + 1] == 10 && body[i + 2] == 45 && body[i + 3] == 45
+            && matches_bytes(body, i + 4, boundary)
+        {
+            if check_after_delimiter(body, i + 4 + blen) is .Some((after, closing)) {
+                return DelimHit { delim_start: i, after, closing }
+            }
+        }
+        i += 1
+    }
+    fail Error { at: 0, reason: "missing opening multipart boundary" }
+}
+
+priv fn find_next_delimiter(body: [u8], start: u64, boundary: str) -> DelimHit fails { Error } {
+    let n = body.len
+    let blen = boundary.len()
+    let i = start
+    while i + 4 + blen <= n {
+        if body[i] == 13 && body[i + 1] == 10 && body[i + 2] == 45 && body[i + 3] == 45
+            && matches_bytes(body, i + 4, boundary)
+        {
+            if check_after_delimiter(body, i + 4 + blen) is .Some((after, closing)) {
+                return DelimHit { delim_start: i, after, closing }
+            }
+        }
+        i += 1
+    }
+    fail Error { at: start, reason: "missing closing multipart boundary" }
+}
+
+// --- Part header parsing ---
+
+priv fn find_header_end(body: [u8], start: u64, max_bytes: u64) -> HeaderEnd fails { Error } {
+    let n = body.len
+    if start + 2 <= n && body[start] == 13 && body[start + 1] == 10 {
+        return HeaderEnd { end: start, after: start + 2 }
+    }
+    let limit = if n - start < max_bytes { n } else { start + max_bytes }
+    let i = start
+    while i + 4 <= n && i < limit {
+        if body[i] == 13 && body[i + 1] == 10 && body[i + 2] == 13 && body[i + 3] == 10 {
+            let hdr_len = i + 2 - start
+            if hdr_len > max_bytes {
+                fail Error { at: start + max_bytes, reason: "part headers exceed max_header_bytes" }
+            }
+            return HeaderEnd { end: i + 2, after: i + 4 }
+        }
+        i += 1
+    }
+    if n - start >= max_bytes {
+        fail Error { at: start + max_bytes, reason: "part headers exceed max_header_bytes" }
+    }
+    fail Error { at: start, reason: "unterminated part headers" }
+}
+
+priv fn parse_part_headers(body: [u8], start: u64, end: u64, max_count: u64) -> ParsedHeaders fails { Error } {
+    let hdr_str = try {
+        std.bytes.to_str(body[start..end])?
+    } catch {
+        std.Malformed { at } => fail Error { at: start + at, reason: "part headers are not valid UTF-8" }
+    }
+    let headers: Vec<Header> = []
+    let disp_opt: Option<str> = .None
+    let content_type = "text/plain"
+    let seen_ct = false
+
+    let i: u64 = 0
+    let hlen = hdr_str.len()
+    while i < hlen {
+        let cr = find_byte_str(hdr_str, i, 13)
+        if cr >= hlen || cr + 1 >= hlen || hdr_str.byte(cr + 1) != 10 {
+            fail Error { at: start + i, reason: "expected CRLF at end of header line" }
+        }
+        let line = hdr_str[i..cr]
+        if line.len() == 0 {
+            fail Error { at: start + i, reason: "unexpected empty header line" }
+        }
+        if is_ows(line.byte(0)) {
+            fail Error { at: start + i, reason: "obsolete folded headers are not supported" }
+        }
+        let colon = find_byte_str(line, 0, 58)
+        if colon >= line.len() {
+            fail Error { at: start + i, reason: "header line is missing ':'" }
+        }
+        let name = line[0..colon].clone()
+        if !is_valid_header_name(name) {
+            fail Error { at: start + i, reason: "invalid header name" }
+        }
+        let value = trim_ows_str(line[colon + 1..line.len()])
+        if headers.len() >= max_count {
+            fail Error { at: start + i, reason: "too many headers in part" }
+        }
+        if eq_ascii_ci(name, "content-disposition") {
+            if disp_opt is .Some(_) {
+                fail Error { at: start + i, reason: "duplicate Content-Disposition header" }
+            }
+            disp_opt = .Some(value.clone())
+        } else if eq_ascii_ci(name, "content-type") {
+            if !seen_ct {
+                content_type = value.clone()
+                seen_ct = true
+            }
+        }
+        headers.push(Header { name, value })
+        i = cr + 2
+    }
+
+    let disp = match disp_opt {
+        .Some(d) => d
+        .None => fail Error { at: start, reason: "missing Content-Disposition header" }
+    }
+    let dlen = disp.len()
+    let semi = find_byte_str(disp, 0, 59)
+    let dtype_end = if semi < dlen { semi } else { dlen }
+    let dtype = trim_ows_str(disp[0..dtype_end])
+    if !eq_ascii_ci(dtype, "form-data") {
+        fail Error { at: start, reason: "Content-Disposition must be form-data" }
+    }
+
+    let field_name: Option<str> = .None
+    let filename: Option<str> = .None
+    let filename_ext: Option<str> = .None
+    let pos = if semi < dlen { semi + 1 } else { dlen }
+    while pos < dlen {
+        let p = read_param(disp, pos)?
+        pos = p.next
+        if p.name == "" { continue }
+        if eq_ascii_ci(p.name, "name") {
+            field_name = .Some(p.value)
+        } else if eq_ascii_ci(p.name, "filename") {
+            filename = .Some(p.value)
+        } else if eq_ascii_ci(p.name, "filename*") {
+            let decoded = decode_ext_utf8(p.value, start + p.at)?
+            filename_ext = .Some(decoded)
+        }
+    }
+
+    let name = match field_name {
+        .Some(fn_str) => fn_str
+        .None => fail Error { at: start, reason: "Content-Disposition is missing name parameter" }
+    }
+    let final_filename: Option<str> = match filename_ext {
+        .Some(fe) => .Some(fe)
+        .None => filename
+    }
+    ParsedHeaders { name, filename: final_filename, content_type, headers }
+}
+
+// --- Helpers ---
+
+priv fn copy_slice_to_vec(body: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if to > from {
+        out.push_bytes(body[from..to])
+    }
+    out.into_vec()
+}
+
+priv fn contains_delimiter(haystack: [u8], boundary: str) -> bool {
+    let hlen = haystack.len
+    let blen = boundary.len()
+    let i: u64 = 0
+    while i + 4 + blen <= hlen {
+        if haystack[i] == 13 && haystack[i + 1] == 10 && haystack[i + 2] == 45 && haystack[i + 3] == 45
+            && matches_bytes(haystack, i + 4, boundary)
+        {
+            let after_b = i + 4 + blen
+            if check_after_delimiter(haystack, after_b) is .Some(_) {
+                return true
+            }
+            // encode appends "\r\n" right after the body, so trailing OWS turns it into a real delimiter.
+            let j = after_b
+            while j < hlen && is_ows(haystack[j]) { j += 1 }
+            if j == hlen {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn push_quoted_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 34 || c == 92 {
+            out.push_byte(92)
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+priv fn clone_part(p: Part) -> Part {
+    let headers: Vec<Header> = []
+    for h in p.headers {
+        headers.push(Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    let filename: Option<str> = match p.filename {
+        .Some(f) => .Some(f.clone())
+        .None => .None
+    }
+    let body = copy_slice_to_vec(p.body.view_of(), 0, p.body.len())
+    Part {
+        name: p.name.clone(),
+        filename,
+        content_type: p.content_type.clone(),
+        headers,
+        body,
+    }
+}
