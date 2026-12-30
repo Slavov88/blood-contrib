@@ -1,0 +1,146 @@
+namespace stun.tests
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+
+test "RFC 5769 §2.1 sample request" {
+    let wire = from_hex("000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf")
+    assert stun.is_stun(wire.view_of())
+    let msg = stun.decode(wire.view_of())?
+    assert msg.class == .Request
+    assert msg.method == stun.METHOD_BINDING
+    assert msg.transaction_id == [0xb7u8, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae]
+
+    let .Some(sw) = msg.find_attr(stun.ATTR_SOFTWARE) else { assert false; return () }
+    assert (stun.decode_text(sw.value.view_of())?) == "STUN test client"
+    let .Some(user) = msg.find_attr(stun.ATTR_USERNAME) else { assert false; return () }
+    assert (stun.decode_text(user.value.view_of())?) == "evtj:h6vY"
+
+    let key = std.bytes.of_str("VOkJxbRl1RmTxUk/WvJxBt")
+    assert (stun.verify_message_integrity(wire.view_of(), key.view_of())?)
+    assert !(stun.verify_message_integrity(wire.view_of(), std.bytes.of_str("wrong").view_of())?)
+    assert (stun.verify_fingerprint(wire.view_of())?)
+
+    let tampered = from_hex("000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001fe80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf")
+    assert !(stun.verify_message_integrity(tampered.view_of(), key.view_of())?)
+    assert !(stun.verify_fingerprint(tampered.view_of())?)
+}
+
+test "RFC 5769 §2.2 sample IPv4 response" {
+    let wire = from_hex("0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96")
+    let msg = stun.decode(wire.view_of())?
+    assert msg.class == .SuccessResponse
+    assert msg.method == stun.METHOD_BINDING
+    let .Some(sw) = msg.find_attr(stun.ATTR_SOFTWARE) else { assert false; return () }
+    assert (stun.decode_text(sw.value.view_of())?) == "test vector"
+    let expected = stun.SocketAddr { ip: .V4([192u8, 0, 2, 1]), port: 32853 }
+    assert (msg.xor_mapped_address()?) == .Some(expected)
+
+    let key = std.bytes.of_str("VOkJxbRl1RmTxUk/WvJxBt")
+    assert (stun.verify_message_integrity(wire.view_of(), key.view_of())?)
+    assert (stun.verify_fingerprint(wire.view_of())?)
+
+    let reencoded = stun.xor_mapped_address_attr(expected, msg.transaction_id)
+    assert reencoded.value == [0x00u8, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]
+}
+
+test "RFC 5769 §2.3 sample IPv6 response" {
+    let wire = from_hex("010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c")
+    let msg = stun.decode(wire.view_of())?
+    let expected_ip: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+    ]
+    let expected = stun.SocketAddr { ip: .V6(expected_ip), port: 32853 }
+    assert (msg.xor_mapped_address()?) == .Some(expected)
+
+    let key = std.bytes.of_str("VOkJxbRl1RmTxUk/WvJxBt")
+    assert (stun.verify_message_integrity(wire.view_of(), key.view_of())?)
+    assert (stun.verify_fingerprint(wire.view_of())?)
+
+    let reencoded = stun.xor_mapped_address_attr(expected, msg.transaction_id)
+    assert reencoded.value == from_hex("0002a1470113a9faa5d3f179bc25f4b5bed2b9d9")
+}
+
+test "RFC 5769 §2.4 long-term auth request encodes byte-for-byte" {
+    let wire = from_hex("000100602112a44278ad3433c6ad72c029da412e00060012e3839ee38388e383aae38383e382afe382b900000015001c662f2f3439396b39353464364f4c33346f4c394653547679363473410014000b6578616d706c652e6f72670000080014f67024656dd64a3e02b8e0712e85c9a28ca89666")
+    let key = stun.long_term_key_md5("マトリックス", "example.org", "TheMatrIX")
+    assert (stun.verify_message_integrity(wire.view_of(), key)?)
+
+    let tid: [u8; 12] = [0x78, 0xad, 0x34, 0x33, 0xc6, 0xad, 0x72, 0xc0, 0x29, 0xda, 0x41, 0x2e]
+    let req = stun.binding_request(tid)
+    req.attrs.push(stun.text_attr(stun.ATTR_USERNAME, "マトリックス"))
+    req.attrs.push(stun.text_attr(stun.ATTR_NONCE, "f//499k954d6OL34oL9FSTvy64sA"))
+    req.attrs.push(stun.text_attr(stun.ATTR_REALM, "example.org"))
+    let body = stun.encode(req)?
+    let signed = stun.append_message_integrity(body.view_of(), key)?
+    assert signed == wire
+}
+
+test "type encoding, sha256 integrity, mapped address, error code and unknown attrs" {
+    let classes: [stun.Class; 4] = [.Request, .Indication, .SuccessResponse, .ErrorResponse]
+    for cls in classes {
+        let enc = stun.encode_type(cls, 0x0ABC)?
+        let (dc, dm) = stun.decode_type(enc)?
+        assert dc == cls && dm == 0x0ABC
+    }
+    assert (try stun.encode_type(.Request, 0x1000)) is .Err(_)
+    assert (try stun.decode_type(0x8000)) is .Err(_)
+
+    let tid: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let msg = stun.Message {
+        class: .ErrorResponse,
+        method: stun.METHOD_BINDING,
+        transaction_id: tid,
+        attrs: [
+            stun.mapped_address_attr(stun.ATTR_MAPPED_ADDRESS, stun.SocketAddr { ip: .V4([203u8, 0, 113, 5]), port: 1234 }),
+            stun.error_code_attr(420, "Unknown Attribute")?,
+            stun.unknown_attributes_attr([0x0025u16, 0x0099]),
+            stun.RawAttr { kind: 0x7777, value: [0x01u8] },
+        ],
+    }
+    let raw = stun.encode(msg)?
+    let key256 = stun.long_term_key_sha256("alice", "realm.test", "secret")
+    let with_mi = stun.append_message_integrity_sha256(raw.view_of(), key256)?
+    let with_fp = stun.append_fingerprint(with_mi.view_of())?
+    assert (stun.verify_message_integrity_sha256(with_fp.view_of(), key256)?)
+    assert (stun.verify_fingerprint(with_fp.view_of())?)
+
+    let decoded = stun.decode(with_fp.view_of())?
+    let .Some(ma) = decoded.find_attr(stun.ATTR_MAPPED_ADDRESS) else { assert false; return () }
+    assert (stun.decode_mapped_address(ma.value.view_of())?) == stun.SocketAddr { ip: .V4([203u8, 0, 113, 5]), port: 1234 }
+    let .Some(ec) = decoded.find_attr(stun.ATTR_ERROR_CODE) else { assert false; return () }
+    let code = stun.decode_error_code(ec.value.view_of())?
+    assert code.code == 420 && code.reason == "Unknown Attribute"
+    let .Some(ua) = decoded.find_attr(stun.ATTR_UNKNOWN_ATTRIBUTES) else { assert false; return () }
+    assert (stun.decode_unknown_attributes(ua.value.view_of())?) == [0x0025u16, 0x0099]
+
+    let known: [u16; 3] = [stun.ATTR_MAPPED_ADDRESS, stun.ATTR_ERROR_CODE, stun.ATTR_UNKNOWN_ATTRIBUTES]
+    assert stun.unknown_comprehension_required(decoded, known) == [0x7777u16, 0x001C]
+}
+
+test "malformed frames return errors without trapping" {
+    assert !stun.is_stun([])
+    assert !stun.is_stun([0u8; 19])
+    assert (try stun.decode([])) is .Err(_)
+    assert (try stun.decode([0u8; 19])) is .Err(_)
+    // Wrong magic cookie
+    assert (try stun.decode([0u8; 20])) is .Err(_)
+    // Top 2 bits non-zero
+    assert (try stun.decode(from_hex("c00100002112a442000000000000000000000000").view_of())) is .Err(_)
+    // Length not multiple of 4
+    assert (try stun.decode(from_hex("000100032112a442000000000000000000000000000000").view_of())) is .Err(_)
+    // Truncated body
+    assert (try stun.decode(from_hex("000100082112a442000000000000000000000000").view_of())) is .Err(_)
+    // Trailing bytes
+    assert (try stun.decode(from_hex("000100002112a442000000000000000000000000deadbeef").view_of())) is .Err(_)
+    // Attribute value exceeds message body
+    assert (try stun.decode(from_hex("000100042112a44200000000000000000000000080220010").view_of())) is .Err(_)
+    // Invalid error code class
+    assert (try stun.error_code_attr(200, "ok")) is .Err(_)
+    assert (try stun.decode_unknown_attributes([0u8, 1, 2])) is .Err(_)
+    assert (try stun.decode_xor_mapped_address([0u8, 9, 0, 0], [0u8; 12])) is .Err(_)
+}

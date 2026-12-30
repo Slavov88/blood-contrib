@@ -1,0 +1,166 @@
+namespace ulid
+
+/// Maximum 48-bit Unix millisecond timestamp representable in a ULID (`2^48 - 1`).
+pub const MAX_TIMESTAMP: u64 = 0x0000_FFFF_FFFF_FFFF
+
+/// Why a ULID could not be constructed, parsed, or incremented.
+@derive(Eq, Show)
+pub struct Error { pub at: u64, pub reason: str }
+
+/// A 128-bit ULID stored in big-endian halves:
+/// `hi` holds the 48-bit millisecond timestamp (bits 16..63) and top 16 random bits (bits 0..15);
+/// `lo` holds the bottom 64 random bits.
+@derive(Copy, Eq, Show)
+pub struct Ulid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// The all-zero ULID (`00000000000000000000000000`).
+pub fn nil() -> Ulid {
+    Ulid { hi: 0, lo: 0 }
+}
+
+/// Constructs a ULID from a 48-bit millisecond timestamp and 80-bit random payload.
+pub fn from_parts(timestamp_ms: u64, rand_hi: u16, rand_lo: u64) -> Ulid fails { Error } {
+    if timestamp_ms > MAX_TIMESTAMP {
+        fail Error { at: 0, reason: "timestamp exceeds 48 bits" }
+    }
+    Ulid { hi: (timestamp_ms << 16) | rand_hi.to_u64(), lo: rand_lo }
+}
+
+/// Constructs a ULID from 16 big-endian bytes.
+pub fn from_bytes(bytes: [u8; 16]) -> Ulid {
+    let hi = std.bytes.load_u64_be(bytes, 0)
+    let lo = std.bytes.load_u64_be(bytes, 8)
+    Ulid { hi, lo }
+}
+
+/// Returns the 16 big-endian bytes of `u`.
+pub fn Ulid.to_bytes(u: Ulid) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut out, 0, u.hi)
+    std.bytes.store_u64_be_slice(mut out, 8, u.lo)
+    out
+}
+
+/// Extracts the 48-bit Unix millisecond timestamp.
+pub fn Ulid.timestamp_ms(u: Ulid) -> u64 {
+    u.hi >> 16
+}
+
+/// Extracts the top 16 bits of the 80-bit random component.
+pub fn Ulid.random_hi(u: Ulid) -> u16 {
+    (u.hi & 0xFFFF).to_u16()
+}
+
+/// Extracts the bottom 64 bits of the 80-bit random component.
+pub fn Ulid.random_lo(u: Ulid) -> u64 {
+    u.lo
+}
+
+/// Encodes `u` as a canonical 26-character uppercase Crockford Base32 string.
+pub fn Ulid.encode(u: Ulid) -> str {
+    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let out = std.bytes.Bytes.new()
+    out.push_byte(alphabet.byte((u.hi >> 61) & 0x1F))
+    let k: u64 = 1
+    while k <= 12 {
+        let shift = 61 - 5 * k
+        out.push_byte(alphabet.byte((u.hi >> shift) & 0x1F))
+        k += 1
+    }
+    let mid = ((u.hi & 1) << 4) | (u.lo >> 60)
+    out.push_byte(alphabet.byte(mid & 0x1F))
+    let j: u64 = 1
+    while j <= 12 {
+        let shift = 60 - 5 * j
+        out.push_byte(alphabet.byte((u.lo >> shift) & 0x1F))
+        j += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Parses a 26-character Crockford Base32 ULID string (case-insensitive; `I`/`L` map to `1`,
+/// `O` maps to `0`). Rejects wrong lengths, invalid characters (including `U` and hyphens),
+/// non-ASCII input, and values overflowing 128 bits (first character > `'7'`).
+pub fn parse(s: str) -> Ulid fails { Error } {
+    let n = s.len()
+    if n != 26 {
+        fail Error { at: n, reason: "ULID must be exactly 26 characters" }
+    }
+    let v: [u64; 26] = [0; 26]
+    let i: u64 = 0
+    while i < 26 {
+        let b = s.byte(i)
+        let d = decode_crockford(b)
+        if d >= 32 {
+            fail Error { at: i, reason: "invalid Crockford Base32 character" }
+        }
+        v[i] = d.to_u64()
+        i += 1
+    }
+    if v[0] > 7 {
+        fail Error { at: 0, reason: "ULID overflows 128 bits" }
+    }
+    let hi: u64 = v[0] << 61
+    let k: u64 = 1
+    while k <= 12 {
+        hi = hi | (v[k] << (61 - 5 * k))
+        k += 1
+    }
+    hi = hi | (v[13] >> 4)
+
+    let lo: u64 = (v[13] & 0xF) << 60
+    let j: u64 = 1
+    while j <= 12 {
+        lo = lo | (v[13 + j] << (60 - 5 * j))
+        j += 1
+    }
+    Ulid { hi, lo }
+}
+
+/// Orders two ULIDs chronologically (identical to lexicographic order of `encode()`).
+pub fn Ulid.compare(a: Ulid, b: Ulid) -> std.Ordering {
+    if a.hi < b.hi { return .Less }
+    if a.hi > b.hi { return .Greater }
+    if a.lo < b.lo { return .Less }
+    if a.lo > b.lo { return .Greater }
+    .Equal
+}
+
+/// Returns the next monotonic ULID after `prev`.
+/// When `now_ms > prev.timestamp_ms()`, builds a fresh ULID from `(now_ms, rand_hi, rand_lo)`.
+/// When `now_ms <= prev.timestamp_ms()`, increments the 80-bit random component by 1,
+/// failing with `Error` if the 80-bit random component overflows.
+pub fn Ulid.next_monotonic(prev: Ulid, now_ms: u64, rand_hi: u16, rand_lo: u64) -> Ulid fails { Error } {
+    if now_ms > MAX_TIMESTAMP {
+        fail Error { at: 0, reason: "timestamp exceeds 48 bits" }
+    }
+    let prev_ms = prev.timestamp_ms()
+    if now_ms > prev_ms {
+        return from_parts(now_ms, rand_hi, rand_lo)?
+    }
+    let rlo = prev.lo
+    let rhi = prev.random_hi()
+    if rlo < std.u64.MAX {
+        return Ulid { hi: prev.hi, lo: rlo + 1 }
+    }
+    if rhi < std.u16.MAX {
+        return from_parts(prev_ms, rhi + 1, 0)?
+    }
+    fail Error { at: 0, reason: "ULID 80-bit random component overflowed" }
+}
+
+priv fn decode_crockford(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }        // '0'..'9'
+    let u = if b >= 97 && b <= 122 { b - 32 } else { b } // ASCII uppercase
+    if u == 79 { return 0 }                         // 'O' -> 0
+    if u == 73 || u == 76 { return 1 }              // 'I', 'L' -> 1
+    if u >= 65 && u <= 72 { return u - 55 }         // 'A'..'H' -> 10..17
+    if u >= 74 && u <= 75 { return u - 56 }         // 'J'..'K' -> 18..19
+    if u >= 77 && u <= 78 { return u - 57 }         // 'M'..'N' -> 20..21
+    if u >= 80 && u <= 84 { return u - 58 }         // 'P'..'T' -> 22..26
+    if u >= 86 && u <= 90 { return u - 59 }         // 'V'..'Z' -> 27..31
+    255
+}

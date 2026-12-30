@@ -1,0 +1,181 @@
+namespace multipart.tests
+
+priv fn ok_form(ct: str, body: [u8]) -> multipart.Form {
+    let .Ok(f) = try multipart.parse(ct, body) else { assert false; return multipart.Form { parts: [] } }
+    f
+}
+
+priv fn refused(ct: str, body: [u8], limits: multipart.Limits) -> str {
+    match try multipart.parse_with_limits(ct, body, limits) {
+        .Ok(_) => "ok"
+        .Err(e) => e.reason
+    }
+}
+
+test "parses text fields and binary file upload" {
+    let ct = "multipart/form-data; boundary=abc123"
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("--abc123\r\n")
+    raw.push_str("Content-Disposition: form-data; name=\"title\"\r\n")
+    raw.push_str("\r\n")
+    raw.push_str("hello world\r\n")
+    raw.push_str("--abc123\r\n")
+    raw.push_str("content-disposition: form-data; name=\"file\"; filename=\"bin.dat\"\r\n")
+    raw.push_str("content-type: application/octet-stream\r\n")
+    raw.push_str("X-Note: ok\r\n")
+    raw.push_str("\r\n")
+    let bin: [u8; 6] = [0x00, 0xff, 0x0d, 0x0a, 0xfe, 0x01]
+    raw.push_bytes(bin)
+    raw.push_str("\r\n--abc123--\r\n")
+    let body = raw.into_vec()
+
+    let f = ok_form(ct, body.view_of())
+    assert f.parts.len() == 2
+    assert (f.text("title")?) == .Some("hello world")
+    assert f.parts[0].filename == .None
+    assert f.parts[0].content_type == "text/plain"
+    assert f.parts[1].name == "file"
+    assert f.parts[1].filename == .Some("bin.dat")
+    assert f.parts[1].content_type == "application/octet-stream"
+    assert f.parts[1].header("x-note") == .Some("ok")
+    assert f.parts[1].header("missing") == .None
+    assert f.parts[1].body == [0x00u8, 0xff, 0x0d, 0x0a, 0xfe, 0x01]
+    assert (try f.parts[1].text()) is .Err(_)
+}
+
+test "quoted boundary, escaped filename, filename*, preamble and epilogue" {
+    let ct = "Multipart/Form-Data; charset=utf-8; Boundary=\"----b 1\""
+    assert (multipart.boundary_from_content_type(ct)?) == "----b 1"
+    let raw = "preamble text\r\n------b 1 \t\r\nContent-Disposition: form-data; name=\"a\"; filename=\"old.txt\"; filename*=UTF-8''caf%C3%A9%20%231.txt\r\n\r\nbody with ------b 1 not preceded by CRLF\r\nand \r\n------b 1X fake suffix\r\n------b 1--\r\nepilogue"
+    let f = ok_form(ct, raw)
+    assert f.parts.len() == 1
+    assert f.parts[0].filename == .Some("café #1.txt")
+    assert (f.parts[0].text()?) == "body with ------b 1 not preceded by CRLF\r\nand \r\n------b 1X fake suffix"
+}
+
+test "empty form and empty part body" {
+    let empty = ok_form("multipart/form-data; boundary=b", "--b--\r\n")
+    assert empty.parts.len() == 0
+    assert (empty.text("x")?) == .None
+
+    let one_empty = ok_form(
+        "multipart/form-data; boundary=b",
+        "--b\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--b--\r\n",
+    )
+    assert one_empty.parts.len() == 1
+    assert (one_empty.text("empty")?) == .Some("")
+}
+
+test "repeated field names preserve order" {
+    let raw = "--b\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\none\r\n--b\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\ntwo\r\n--b--\r\n"
+    let f = ok_form("multipart/form-data; boundary=b", raw)
+    let tags = f.get_all("tag")
+    assert tags.len() == 2
+    assert (tags[0].text()?) == "one"
+    assert (tags[1].text()?) == "two"
+    assert (f.get("tag") is .Some(_))
+    assert f.get("nope") == .None
+}
+
+test "enforces all size and count limits" {
+    let ct = "multipart/form-data; boundary=b"
+    let raw = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\nX-1: v\r\n\r\nhello\r\n--b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nworld\r\n--b--\r\n"
+    let d = multipart.default_limits()
+
+    let l_total = multipart.Limits { max_total_bytes: 10, ..d }
+    assert refused(ct, raw, l_total) == "body exceeds max_total_bytes"
+
+    let l_parts = multipart.Limits { max_parts: 1, ..d }
+    assert refused(ct, raw, l_parts) == "too many parts"
+
+    let l_hdrs = multipart.Limits { max_headers_per_part: 1, ..d }
+    assert refused(ct, raw, l_hdrs) == "too many headers in part"
+
+    let l_hbytes = multipart.Limits { max_header_bytes: 20, ..d }
+    assert refused(ct, raw, l_hbytes) == "part headers exceed max_header_bytes"
+
+    let l_pbytes = multipart.Limits { max_part_bytes: 4, ..d }
+    assert refused(ct, raw, l_pbytes) == "part body exceeds max_part_bytes"
+}
+
+test "broken inputs return errors without trapping" {
+    let d = multipart.default_limits()
+    assert refused("text/plain", "", d) == "content-type must be multipart/form-data"
+    assert refused("multipart/form-data", "", d) == "missing boundary parameter"
+    assert refused("multipart/form-data; boundary=", "", d) == "missing parameter value"
+    assert refused("multipart/form-data; boundary=\"abc \"", "", d) == "boundary must not end with a space"
+    assert refused("multipart/form-data; boundary=a; boundary=b", "", d) == "duplicate boundary parameter"
+    assert refused("multipart/form-data; boundary=\"abc", "", d) == "unclosed quoted parameter value"
+    assert refused("multipart/form-data; boundary=b", "", d) == "missing opening multipart boundary"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi", d) == "missing closing multipart boundary"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"a\"", d) == "unterminated part headers"
+    assert refused("multipart/form-data; boundary=b", "--b\r\n\r\nhi\r\n--b--\r\n", d) == "missing Content-Disposition header"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: attachment; name=\"a\"\r\n\r\nhi\r\n--b--\r\n", d) == "Content-Disposition must be form-data"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data\r\n\r\nhi\r\n--b--\r\n", d) == "Content-Disposition is missing name parameter"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n bad: x\r\n\r\nhi\r\n--b--\r\n", d) == "obsolete folded headers are not supported"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"a\"\r\nNoColon\r\n\r\nhi\r\n--b--\r\n", d) == "header line is missing ':'"
+    assert refused("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"a\"; filename*=UTF-8''%ZZ\r\n\r\nhi\r\n--b--\r\n", d) == "invalid percent-escape in filename*"
+}
+
+test "encode and parse roundtrip" {
+    let parts: Vec<multipart.Part> = [
+        multipart.Part {
+            name: "note",
+            filename: .None,
+            content_type: "text/plain",
+            headers: [],
+            body: std.bytes.of_str("line 1\r\nline 2\r\n"),
+        },
+        multipart.Part {
+            name: "up\"load",
+            filename: .Some("a\\b\"c.bin"),
+            content_type: "application/octet-stream",
+            headers: [multipart.Header { name: "X-Id", value: "42" }],
+            body: [0x00u8, 0x01, 0x7f, 0xff],
+        },
+    ]
+    let encoded = multipart.encode("----test-bound", parts)?
+    let parsed = ok_form("multipart/form-data; boundary=----test-bound", encoded.view_of())
+    assert parsed.parts.len() == 2
+    assert (parsed.parts[0].text()?) == "line 1\r\nline 2\r\n"
+    assert parsed.parts[1].name == "up\"load"
+    assert parsed.parts[1].filename == .Some("a\\b\"c.bin")
+    assert parsed.parts[1].header("x-id") == .Some("42")
+    assert parsed.parts[1].body == [0x00u8, 0x01, 0x7f, 0xff]
+
+    let bad: Vec<multipart.Part> = [
+        multipart.Part {
+            name: "x",
+            filename: .None,
+            content_type: "text/plain",
+            headers: [],
+            body: std.bytes.of_str("hi\r\n--bnd\r\nspoof"),
+        },
+    ]
+    assert (try multipart.encode("bnd", bad)) is .Err(_)
+
+    let bad_tail: Vec<multipart.Part> = [
+        multipart.Part {
+            name: "x",
+            filename: .None,
+            content_type: "text/plain",
+            headers: [],
+            body: std.bytes.of_str("hi\r\n--bnd  "),
+        },
+    ]
+    assert (try multipart.encode("bnd", bad_tail)) is .Err(_)
+
+    let decoy: Vec<multipart.Part> = [
+        multipart.Part {
+            name: "x",
+            filename: .None,
+            content_type: "text/plain",
+            headers: [],
+            body: std.bytes.of_str("hi\r\n--bndX\r\nend"),
+        },
+    ]
+    let decoy_enc = multipart.encode("bnd", decoy)?
+    let decoy_parsed = ok_form("multipart/form-data; boundary=bnd", decoy_enc.view_of())
+    assert decoy_parsed.parts.len() == 1
+    assert (decoy_parsed.parts[0].text()?) == "hi\r\n--bndX\r\nend"
+}

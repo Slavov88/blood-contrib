@@ -1,0 +1,5 @@
+/// Encodes, decodes, and orders 128-bit ULIDs (Crockford Base32).
+Package {
+    name: "ulid"
+    caps: []
+}

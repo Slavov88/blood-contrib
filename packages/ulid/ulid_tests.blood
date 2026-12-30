@@ -1,0 +1,82 @@
+namespace ulid.tests
+
+test "spec boundary vectors: nil, max, and overflow" {
+    let z = ulid.nil()
+    assert z.encode() == "00000000000000000000000000"
+    assert (ulid.parse("00000000000000000000000000")?) == z
+    assert z.timestamp_ms() == 0 && z.random_hi() == 0 && z.random_lo() == 0
+
+    let max = ulid.from_parts(ulid.MAX_TIMESTAMP, 0xFFFF, std.u64.MAX)?
+    assert max.encode() == "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+    assert (ulid.parse("7ZZZZZZZZZZZZZZZZZZZZZZZZZ")?) == max
+    assert max.to_bytes() == [0xFFu8; 16]
+
+    assert (try ulid.parse("80000000000000000000000000")) is .Err(_)
+    assert (try ulid.from_parts(ulid.MAX_TIMESTAMP + 1, 0, 0)) is .Err(_)
+}
+
+test "Crockford Base32 case-insensitivity and ambiguous characters" {
+    let canonical = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    let parsed = ulid.parse(canonical)?
+    assert parsed.encode() == canonical
+    assert (ulid.parse("01arz3ndektsv4rrffq69g5fav")?) == parsed
+    // Timestamp of 01ARZ3NDEKTSV4RRFFQ69G5FAV is 1469918176385 (from ULID spec example)
+    assert parsed.timestamp_ms() == 1_469_922_850_259
+
+    // I/i/L/l decode as 1; O/o decode as 0
+    let equiv = ulid.parse("OiARZ3NDEKTSV4RRFFQ69G5FAV")?
+    let expected = ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")?
+    assert equiv == expected
+    assert (ulid.parse("olARZ3NDEKTSV4RRFFQ69G5FAV")?) == expected
+}
+
+test "bytes roundtrip and chronological ordering" {
+    let a = ulid.from_parts(1_700_000_000_000, 0x1234, 0x5678_9ABC_DEF0_1234)?
+    let b = ulid.from_bytes(a.to_bytes())
+    assert a == b
+    assert a.timestamp_ms() == 1_700_000_000_000
+    assert a.random_hi() == 0x1234
+    assert a.random_lo() == 0x5678_9ABC_DEF0_1234
+    assert (ulid.parse(a.encode())?) == a
+
+    let later = ulid.from_parts(1_700_000_000_001, 0, 0)?
+    assert ulid.Ulid.compare(a, later) == .Less
+    assert ulid.Ulid.compare(later, a) == .Greater
+    assert ulid.Ulid.compare(a, a) == .Equal
+}
+
+test "monotonic increment, carry, clock rollback, and 80-bit overflow" {
+    let u0 = ulid.from_parts(1000, 0x0001, 5)?
+    let u1 = u0.next_monotonic(1000, 0, 0)?
+    assert u1.timestamp_ms() == 1000 && u1.random_hi() == 0x0001 && u1.random_lo() == 6
+
+    // Clock moved backwards: still strictly greater than u1
+    let u2 = u1.next_monotonic(500, 0, 0)?
+    assert u2.timestamp_ms() == 1000 && u2.random_lo() == 7
+
+    // Clock moved forward: uses fresh random parts
+    let u3 = u2.next_monotonic(1001, 0x0002, 99)?
+    assert u3.timestamp_ms() == 1001 && u3.random_hi() == 0x0002 && u3.random_lo() == 99
+
+    // Carry from lo into hi
+    let edge_lo = ulid.from_parts(2000, 0x000A, std.u64.MAX)?
+    let carried = edge_lo.next_monotonic(2000, 0, 0)?
+    assert carried.timestamp_ms() == 2000 && carried.random_hi() == 0x000B && carried.random_lo() == 0
+
+    // 80-bit random overflow returns Error
+    let edge_all = ulid.from_parts(2000, 0xFFFF, std.u64.MAX)?
+    assert (try edge_all.next_monotonic(2000, 0, 0)) is .Err(_)
+    // Advancing timestamp escapes the overflow
+    let recovered = edge_all.next_monotonic(2001, 0, 0)?
+    assert recovered.timestamp_ms() == 2001 && recovered.random_hi() == 0 && recovered.random_lo() == 0
+}
+
+test "malformed inputs return errors without trapping" {
+    assert (try ulid.parse("")) is .Err(_)
+    assert (try ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FA")) is .Err(_)
+    assert (try ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAV0")) is .Err(_)
+    assert (try ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAU")) is .Err(_) // 'U' invalid
+    assert (try ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FA-")) is .Err(_) // '-' invalid
+    assert (try ulid.parse("café000000000000000000000")) is .Err(_)  // non-ASCII
+    assert (try ulid.parse("80000000000000000000000000")) is .Err(_) // overflow
+}

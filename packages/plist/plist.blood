@@ -1,6 +1,6 @@
 namespace plist
 
-/// Offset is a zero-based byte position in the XML, or 0 when writing.
+/// Offset is a zero-based byte position in the input, or 0 when writing.
 pub struct Error { pub offset: u64, pub reason: str }
 
 /// Dictionaries keep their original order and have unique, case-sensitive keys.

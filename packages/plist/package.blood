@@ -1,4 +1,4 @@
-/// Reads and writes Apple XML property lists.
+/// Reads and writes Apple XML and binary property lists.
 Package {
     name: "plist"
     caps: []
