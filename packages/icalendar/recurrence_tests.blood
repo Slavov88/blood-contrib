@@ -1,0 +1,173 @@
+namespace icalendar.tests
+
+priv fn event_with(fields: str) -> icalendar.Component {
+    let cal = read("BEGIN:VCALENDAR\nBEGIN:VEVENT\n$fields\nEND:VEVENT\nEND:VCALENDAR")
+    cal.components[0].clone()
+}
+
+priv fn day(s: str) -> std.time.Date {
+    let .Ok(d) = try std.time.parse_date(s) else { assert false; return std.time.civil_from_days(0) }
+    d
+}
+
+priv fn starts(fields: str, first: str, last: str) -> Vec<str> {
+    let .Ok(times) = try icalendar.occurrences(event_with(fields), day(first), day(last)) else {
+        assert false
+        return []
+    }
+    let out: Vec<str> = []
+    for t in times {
+        match t {
+            .Date(d) => out.push(std.time.format_date(d))
+            .Floating(d, clock) => out.push("${std.time.format_date(d)}T$clock")
+            .Utc(d, clock) => out.push("${std.time.format_date(d)}T${clock}Z")
+            .Zoned(_, _, _) => assert false
+        }
+    }
+    out
+}
+
+priv fn rejects(fields: str) -> bool {
+    let result = try icalendar.occurrences(event_with(fields), day("2024-01-01"), day("2024-12-31"))
+    result is .Err(_)
+}
+
+test "one-off starts and empty inclusive windows" {
+    let fields = "DTSTART;VALUE=DATE:20240120"
+    assert starts(fields, "2024-01-20", "2024-01-20") == ["2024-01-20"]
+    assert starts(fields, "2024-01-21", "2024-01-22").len() == 0
+    assert starts("$fields\nEXDATE;VALUE=DATE:20240120", "2024-01-20", "2024-01-20").len() == 0
+    assert rejects("SUMMARY:missing start")
+    assert rejects("$fields\nDTSTART;VALUE=DATE:20240120")
+}
+
+test "skip absent days without clamping the next month or consuming COUNT" {
+    let fields = "DTSTART;VALUE=DATE:20240131\nRRULE:FREQ=MONTHLY;COUNT=4"
+    assert starts(fields, "2024-01-01", "2024-12-31") == ["2024-01-31", "2024-03-31", "2024-05-31", "2024-07-31"]
+    let leap = "DTSTART;VALUE=DATE:20960229\nRRULE:FREQ=YEARLY;COUNT=2"
+    assert starts(leap, "2097-01-01", "2110-01-01") == ["2104-02-29"]
+}
+
+test "COUNT precedes clipping and exclusion, extra dates are an independent union" {
+    let fields = "EXDATE:20240503T120000Z,20240501T090000Z\nRDATE:20240503T120000Z,20240503T090000Z\n"
+    fields.push("RRULE:COUNT=3;FREQ=DAILY\nDTSTART:20240501T090000Z\n")
+    fields.push("RDATE:20240504T100000Z,20240503T080000Z\nEXDATE:20240502T090000Z")
+    assert starts(fields, "2024-05-02", "2024-05-31") == ["2024-05-03T080000Z", "2024-05-03T090000Z", "2024-05-04T100000Z"]
+}
+
+test "RFC 5545 section 3.8.5.3 week start examples as floating times" {
+    let fields = "DTSTART:19970805T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU"
+    assert starts(fields, "1997-08-01", "1997-08-31") == ["1997-08-05T090000", "1997-08-10T090000", "1997-08-19T090000", "1997-08-24T090000"]
+    assert starts("$fields;WKST=SU", "1997-08-01", "1997-08-31") == ["1997-08-05T090000", "1997-08-17T090000", "1997-08-19T090000", "1997-08-31T090000"]
+}
+
+test "UNTIL compares entire clock values and does not limit RDATE" {
+    let fields = "DTSTART:20240228T090000Z\nRRULE:freq=daily;until=20240301T"
+    let first = "2024-02-29"
+    let last = "2024-03-02"
+    assert starts("${fields}090000Z", first, last) == ["2024-02-29T090000Z", "2024-03-01T090000Z"]
+    assert starts("${fields}085959Z\nRDATE:20240302T170000Z", first, last) == ["2024-02-29T090000Z", "2024-03-02T170000Z"]
+    let dates = "DTSTART;VALUE=date:20240228\nRRULE:until=20240229;freq=daily"
+    assert starts(dates, first, last) == ["2024-02-29"]
+}
+
+test "RFC 5545 invalid February 30 and signed month days" {
+    let fields = "DTSTART;VALUE=DATE:20070115\nRRULE:FREQ=MONTHLY;BYMONTHDAY=15,30;COUNT=5"
+    assert starts(fields, "2007-01-01", "2007-04-30") == ["2007-01-15", "2007-01-30", "2007-02-15", "2007-03-15", "2007-03-30"]
+    let last = "DTSTART;VALUE=DATE:20240131\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1,+31;COUNT=4"
+    assert starts(last, "2024-02-01", "2024-04-30") == ["2024-02-29", "2024-03-31", "2024-04-30"]
+}
+
+test "weekly defaults to the start weekday, daily intervals stay anchored before 1970" {
+    let fields = "DTSTART;VALUE=DATE:19680101\nRRULE:INTERVAL=2;FREQ="
+    assert starts("${fields}WEEKLY", "1968-01-04", "1968-01-30") == ["1968-01-15", "1968-01-29"]
+    assert starts("${fields}DAILY;BYDAY=MO,WE,FR", "1968-01-04", "1968-01-17") == ["1968-01-05", "1968-01-15", "1968-01-17"]
+}
+
+test "yearly defaults do not restrict explicit days to DTSTART's month" {
+    let fields = "DTSTART;VALUE=DATE:20240101\nRRULE:FREQ=YEARLY"
+    assert starts("$fields;BYMONTHDAY=1", "2024-01-02", "2024-03-31") == ["2024-02-01", "2024-03-01"]
+    assert starts("$fields;BYMONTH=1,3", "2024-01-01", "2024-04-30") == ["2024-01-01", "2024-03-01"]
+    assert starts("$fields;BYDAY=+1MO,-1MO", "2024-01-01", "2025-01-31") == ["2024-01-01", "2024-12-30", "2025-01-06"]
+    assert starts("$fields;BYDAY=1MO,-1MO;BYMONTH=1,3", "2024-01-01", "2024-04-30") == ["2024-01-01", "2024-01-29", "2024-03-04", "2024-03-25"]
+}
+
+test "BYDAY alternatives form a union, separate filters intersect" {
+    let fields = "DTSTART:20240101T090000\nRRULE:FREQ=MONTHLY;BYDAY=1MO,WE;UNTIL=20240131T235959"
+    let times = starts(fields, "2024-01-01", "2024-01-31")
+    assert times == ["2024-01-01T090000", "2024-01-03T090000", "2024-01-10T090000", "2024-01-17T090000", "2024-01-24T090000", "2024-01-31T090000"]
+    let dates = "DTSTART;VALUE=DATE:20240101\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1;BYDAY=MO,TU,WE,TH,FR"
+    assert starts(dates, "2024-05-01", "2024-07-31") == ["2024-05-01", "2024-07-01"]
+}
+
+test "no rule: repeated RDATE and EXDATE still form one ordered set" {
+    let fields = "DTSTART;VALUE=DATE:20240101\nRDATE;VALUE=DATE:20240229,20240102\nRDATE;VALUE=DATE:20240102\nEXDATE;VALUE=DATE:20240101"
+    assert starts(fields, "2024-01-01", "2024-02-29") == ["2024-01-02", "2024-02-29"]
+}
+
+test "unlimited rules can jump to a remote window, COUNT cannot restart there" {
+    let fields = "DTSTART;VALUE=DATE:00010101\nRRULE:FREQ=DAILY"
+    assert starts(fields, "9999-12-30", "9999-12-31") == ["9999-12-30", "9999-12-31"]
+    assert starts("$fields;COUNT=1", "9999-12-30", "9999-12-31").len() == 0
+    let sparse = event_with("$fields;INTERVAL=2147483647;COUNT=2")
+    assert (try icalendar.occurrences(sparse, day("9999-01-01"), day("9999-01-01"))) is .Err(_)
+}
+
+test "reject invalid windows and non-master components" {
+    let event = event_with("DTSTART;VALUE=DATE:20240101")
+    let d = day("2024-01-01")
+    assert (try icalendar.occurrences(event, day("2024-01-02"), d)) is .Err(_)
+    let bad = std.time.Date { year: 2024, month: std.time.Month(2), day: std.time.Day(31) }
+    assert (try icalendar.occurrences(event, d, bad)) is .Err(_)
+    event.name = "VTODO"
+    assert (try icalendar.occurrences(event, d, d)) is .Err(_)
+    assert rejects("DTSTART;VALUE=DATE:20240101\nRECURRENCE-ID;VALUE=DATE:20240101")
+}
+
+test "reject conflicting value forms, invalid dates and duplicate fields" {
+    let fields = "DTSTART:20240101T090000Z\n"
+    let invalid = [
+        "RDATE:20240101T090000", "RDATE;VALUE=PERIOD:20240101T090000Z/PT1H", "EXDATE;VALUE=DATE:20240101",
+        "RDATE:20240101T090000Z,", "EXDATE:20230229T090000Z", "EXDATE;TZID=X:20240202T090000",
+        "RRULE:FREQ=DAILY;UNTIL=20240102T090000", "RRULE:FREQ=DAILY;UNTIL=20240101T085959Z",
+        "RRULE:FREQ=DAILY\nRRULE:FREQ=DAILY", "EXRULE:FREQ=DAILY", "RRULE;VALUE=DATE:FREQ=DAILY",
+    ]
+    for suffix in invalid { assert rejects("$fields$suffix") }
+    assert rejects("DTSTART;VALUE=DATE;VALUE=DATE:20240101")
+    assert rejects("DTSTART:20161231T235960Z")
+}
+
+test "reject duplicate or out-of-range parts and unsynchronized starts" {
+    let fields = "DTSTART;VALUE=DATE:20240101\nRRULE:FREQ=MONTHLY;"
+    let invalid = [
+        "FREQ=MONTHLY", "count=1;COUNT=2", "COUNT=3;UNTIL=20240301", "INTERVAL=+1", "COUNT=18446744073709551616",
+        "BYDAY=-0MO", "BYDAY=54MO", "BYDAY=MO,", "BYDAY=TU", "BYMONTHDAY=0", "BYMONTHDAY=32", "BYMONTHDAY=001",
+        "BYMONTH=13", "BYMONTH=2", "WKST=XX", "BYHOUR=10", "BYDAY=雪",
+    ]
+    for part in invalid { assert rejects("$fields$part") }
+}
+
+test "unsupported or broken rules are not silently approximated" {
+    let invalid = [
+        "", "COUNT=4", "FREQ=SECONDLY", "FREQ=DAILY;COUNT=0", "FREQ=DAILY;INTERVAL=0", "FREQ=DAILY;BYDAY=1MO",
+        "FREQ=DAILY;BYSETPOS=1", "FREQ=WEEKLY;BYMONTHDAY=1", "FREQ=MONTHLY;BYDAY=éX",
+    ]
+    for rule in invalid { assert rejects("DTSTART;VALUE=DATE:20240101\nRRULE:$rule") }
+    assert rejects("DTSTART;TZID=Europe/Sofia:20240101T090000\nRRULE:FREQ=DAILY")
+}
+
+test "budget checks apply before deduplication, including repeated properties" {
+    let fields = "DTSTART;VALUE=DATE:20240101\n"
+    let rule = "FREQ=DAILY;COUNT="
+    while rule.len() < 4095 { rule.push("0") }
+    assert !rejects("${fields}RRULE:${rule}1")
+    assert rejects("${fields}RRULE:${rule}01")
+    let days = "RRULE:FREQ=WEEKLY;BYDAY=MO"
+    for _ in 0..63 { days.push(",MO") }
+    assert !rejects("$fields$days")
+    assert rejects("$fields$days,MO")
+    let dates = "RDATE;VALUE=DATE:20240102"
+    for _ in 0..4095 { dates.push(",20240102") }
+    assert starts("$fields$dates", "2024-01-01", "2024-01-02") == ["2024-01-01", "2024-01-02"]
+    assert rejects("$fields$dates\nEXDATE;VALUE=DATE:20240101")
+}

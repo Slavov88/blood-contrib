@@ -1,0 +1,87 @@
+namespace icalendar
+
+priv const MAX_SCAN_DAYS: i64 = 36600
+
+// Walk real civil days rather than adding clamped months or years. In particular,
+// a missing February 29 or April 31 can neither shift subsequent starts nor count.
+priv fn expand(rule: Rule, start: Stamp, first: std.time.Date, last: std.time.Date, mut out: Vec<Stamp>) fails { Error } {
+    let base = std.time.days_from_civil(start.date)
+    if !matches_day(rule, start.date, start.date, 0) {
+        // RFC 5545 section 3.8.5.3 leaves an unsynchronized series undefined.
+        fail recurrence_error("DTSTART does not match RRULE")
+    }
+    let low = std.time.days_from_civil(first)
+    let high = std.time.days_from_civil(last)
+    if rule.until is .Some(end) {
+        let stop = std.time.days_from_civil(end.date)
+        if start.clock > end.clock { stop -= 1 }
+        if stop < high { high = stop }
+    }
+    // COUNT includes starts before the window. Without COUNT, jump straight to
+    // the requested window, keeping the phase of each interval tied to DTSTART.
+    let count = rule.count ?? 0
+    let begin = if count == 0 && low > base { low } else { base }
+    let cursor = begin
+    let found: i64 = 0
+    while cursor <= high {
+        if cursor - begin >= MAX_SCAN_DAYS { fail recurrence_error("recurrence scan exceeds 36600 days") }
+        let d = std.time.civil_from_days(cursor)
+        if matches_day(rule, start.date, d, cursor - base) {
+            if cursor >= low { out.push(Stamp { date: d, clock: start.clock.clone(), utc: start.utc }) }
+            found += 1
+            if found == count { break }
+        }
+        cursor += 1
+    }
+}
+
+// Use the same Monday-based numbering as the BYDAY and WKST parser.
+priv fn weekday(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6,
+    }
+}
+
+priv fn matches_day(r: Rule, start: std.time.Date, d: std.time.Date, elapsed: i64) -> bool {
+    let years = (d.year - start.year).to_i64()
+    let period = match r.freq {
+        .Daily => elapsed
+        .Weekly => (elapsed + (weekday(start) + 7 - r.week_start) % 7) / 7
+        .Monthly => years * 12 + d.month.to_i64() - start.month.to_i64()
+        .Yearly => years
+    }
+    if period % r.interval != 0 { return false }
+    if r.months.len() != 0 && !r.months.contains(d.month.to_i64()) { return false }
+    if r.month_days.len() != 0 {
+        let day = d.day.to_i64()
+        let length = std.time.days_in_month(d.year, d.month).to_i64()
+        if !r.month_days.contains(day) && !r.month_days.contains(day - length - 1) { return false }
+    }
+    if r.days.len() != 0 { return matches_weekday(r, d) }
+    if r.freq == .Weekly { return elapsed % 7 == 0 }
+    // Only default missing selectors. YEARLY;BYMONTHDAY=1 selects *every*
+    // month's first day, but YEARLY alone keeps both the month and day.
+    if r.month_days.len() == 0 && (r.freq == .Monthly || r.freq == .Yearly) {
+        if r.freq == .Yearly && r.months.len() == 0 && d.month != start.month { return false }
+        return d.day == start.day
+    }
+    true
+}
+
+priv fn matches_weekday(r: Rule, d: std.time.Date) -> bool {
+    let w = weekday(d)
+    let before = d.day.to_i64() - 1
+    let length = std.time.days_in_month(d.year, d.month).to_i64()
+    // Without BYMONTH an ordinal YEARLY weekday is relative to the whole year.
+    if r.freq == .Yearly && r.months.len() == 0 {
+        let jan = std.time.Date { year: d.year, month: std.time.Month(1), day: std.time.Day(1) }
+        before = std.time.days_from_civil(d) - std.time.days_from_civil(jan)
+        length = if std.time.is_leap(d.year) { 366 } else { 365 }
+    }
+    let after = length - before - 1
+    for part in r.days {
+        if part.weekday != w { continue }
+        if part.ordinal == 0 || part.ordinal == 1 + before / 7 || part.ordinal == -1 - after / 7 { return true }
+    }
+    false
+}

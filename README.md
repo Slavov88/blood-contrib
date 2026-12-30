@@ -12,7 +12,7 @@ This is a community project. It is not part of Blood, and the Blood team does no
 |---|---|---|
 | [dockerfile](packages/dockerfile) | Reads Dockerfiles into their instructions | @yuseferi |
 | [editorconfig](packages/editorconfig) | Reads EditorConfig files and finds the settings for a path | @zakarm |
-| [icalendar](packages/icalendar) | Reads and writes iCalendar events (.ics), including folded lines and quoted parameters | @Slavov88 |
+| [icalendar](packages/icalendar) | Reads and writes iCalendar events (.ics) and expands common recurrence rules | @Slavov88 |
 | [ini](packages/ini) | Reads and writes INI files, with sections, comments, quoted values and line numbers in errors | @yuseferi |
 | [plist](packages/plist) | Reads and writes Apple XML property lists | @Slavov88 |
 | [shellwords](packages/shellwords) | Splits POSIX shell command lines into words and quotes words for shell commands | @PriyanujBora |

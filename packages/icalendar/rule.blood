@@ -1,0 +1,110 @@
+namespace icalendar
+
+@derive(Eq, Copy)
+priv enum Frequency { Daily, Weekly, Monthly, Yearly }
+
+// Monday is 0. Ordinal 0 means every such weekday, not the zeroth weekday.
+@derive(Copy)
+priv struct ByDay { weekday: i64, ordinal: i64 }
+
+priv struct Rule {
+    freq: Frequency,
+    interval: i64,
+    count: Option<i64>,
+    until: Option<Stamp>,
+    week_start: i64,
+    months: Vec<i64>,
+    month_days: Vec<i64>,
+    days: Vec<ByDay>,
+}
+
+// RFC 5545 section 3.3.10: accept the parts in any order, but only once.
+priv fn parse_rule(src: str, start: Stamp) -> Rule fails { Error } {
+    if src.len() > 4096 { fail recurrence_error("RRULE exceeds 4096 bytes") }
+    let rule = Rule {
+        freq: .Daily, interval: 1, count: .None, until: .None,
+        week_start: 0, months: [], month_days: [], days: [],
+    }
+    let seen: Vec<str> = []
+    for part in std.text.ascii_upper_str(src).split(";") {
+        let .Ok(at) = try part.find("=") else { fail recurrence_error("expected RRULE name=value") }
+        let name = part[..at].clone()
+        let value = part[at + 1..].clone()
+        if seen.contains(name) { fail recurrence_error("duplicate RRULE part: $name") }
+        if name == "FREQ" { rule.freq = frequency(value)? }
+        else if name == "INTERVAL" { rule.interval = positive(value)? }
+        else if name == "COUNT" { rule.count = .Some(positive(value)?) }
+        else if name == "UNTIL" {
+            let end = stamp(value, start.clock == "")?
+            if end.utc != start.utc || end < start { fail recurrence_error("UNTIL must match DTSTART's form and not precede it") }
+            rule.until = .Some(end)
+        } else if name == "WKST" { rule.week_start = weekday_number(value)? }
+        else if name == "BYDAY" {
+            for s in selector_list(value)? { rule.days.push(by_day(s)?) }
+        } else if name == "BYMONTHDAY" {
+            for s in selector_list(value)? { rule.month_days.push(ordinal(s, 31)?) }
+        } else if name == "BYMONTH" {
+            for s in selector_list(value)? {
+                let month = positive(s)?
+                if s.len() > 2 || month > 12 { fail recurrence_error("invalid BYMONTH") }
+                rule.months.push(month)
+            }
+        } else { fail recurrence_error("unsupported RRULE part: $name") }
+        seen.push(name)
+    }
+    if !seen.contains("FREQ") { fail recurrence_error("missing FREQ") }
+    if rule.count.is_some() && rule.until.is_some() { fail recurrence_error("COUNT and UNTIL are mutually exclusive") }
+    if rule.freq == .Weekly && rule.month_days.len() != 0 { fail recurrence_error("BYMONTHDAY is not allowed with WEEKLY") }
+    if rule.freq == .Daily || rule.freq == .Weekly {
+        for d in rule.days {
+            if d.ordinal != 0 { fail recurrence_error("ordinal BYDAY requires MONTHLY or YEARLY") }
+        }
+    }
+    rule
+}
+
+priv fn selector_list(value: str) -> Vec<str> fails { Error } {
+    let items = value.split(",")
+    if items.len() > 64 { fail recurrence_error("more than 64 entries in selector list") }
+    items
+}
+
+priv fn frequency(s: str) -> Frequency fails { Error } {
+    if s == "DAILY" { return .Daily }
+    if s == "WEEKLY" { return .Weekly }
+    if s == "MONTHLY" { return .Monthly }
+    if s == "YEARLY" { return .Yearly }
+    fail recurrence_error("expected DAILY, WEEKLY, MONTHLY or YEARLY")
+}
+
+priv fn positive(s: str) -> i64 fails { Error } {
+    if digits(s, 0, s.len()) {
+        let n = std.num.parse_i64(s) ?? 0
+        if n > 0 && n <= 2147483647 { return n }
+    }
+    fail recurrence_error("expected a positive 32-bit integer")
+}
+
+priv fn ordinal(s: str, limit: i64) -> i64 fails { Error } {
+    let signed = s.starts_with("+") || s.starts_with("-")
+    let from: u64 = if signed { 1 } else { 0 }
+    if s.len() > from + 2 { fail recurrence_error("ordinal has more than two digits") }
+    let n = positive(s[from..])?
+    if n > limit { fail recurrence_error("ordinal out of range") }
+    if s.starts_with("-") { -n } else { n }
+}
+
+priv fn weekday_number(s: str) -> i64 fails { Error } {
+    let names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    for i in 0..names.len() { if s == names[i] { return i.to_i64() } }
+    fail recurrence_error("expected a two-letter weekday")
+}
+
+priv fn by_day(s: str) -> ByDay fails { Error } {
+    // Only split before an ASCII suffix, never in the middle of a UTF-8 scalar.
+    let n = s.len()
+    if n < 2 || !std.text.is_ascii_alpha(s.byte(n - 2)) { fail recurrence_error("invalid BYDAY") }
+    let weekday = weekday_number(s[n - 2..])?
+    let rank: i64 = if n == 2 { 0 } else { ordinal(s[..n - 2], 53)? }
+    ByDay { weekday, ordinal: rank }
+}
