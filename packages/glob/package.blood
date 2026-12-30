@@ -1,0 +1,5 @@
+/// Matches file paths against glob patterns (*, **, ?, [a-z]).
+Package {
+    name: "glob"
+    caps: []
+}
