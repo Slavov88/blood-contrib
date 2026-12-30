@@ -18,6 +18,7 @@ This is a community project. It is not part of Blood, and the Blood team does no
 | [plist](packages/plist) | Reads and writes Apple XML property lists | @Slavov88 |
 | [shellwords](packages/shellwords) | Splits POSIX shell command lines into words and quotes words for shell commands | @PriyanujBora |
 | [stun](packages/stun) | Encodes and decodes STUN messages (RFC 8489) for IPv4 and IPv6 | @PriyanujBora |
+| [ulid](packages/ulid) | Encodes, decodes, and orders 128-bit ULIDs (Crockford Base32) | @PriyanujBora |
 
 To use one:
 
