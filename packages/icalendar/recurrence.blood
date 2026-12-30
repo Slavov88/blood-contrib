@@ -1,0 +1,119 @@
+namespace icalendar
+
+priv const MAX_DATES: u64 = 4096
+
+// Every member of a recurrence set has the same form. An empty clock denotes DATE;
+// otherwise the six validated digits sort in time order, including for RDATEs.
+@derive(Eq, Ord)
+priv struct Stamp { date: std.time.Date, clock: str, utc: bool }
+
+/// Unique starts of one master VEVENT, in order, from first through last inclusive.
+/// Supports DATE, floating and UTC only. Unsupported rules and budget overruns fail
+/// rather than returning a partial schedule. No duration or detached overrides.
+pub fn occurrences(event: Component, first: std.time.Date, last: std.time.Date) -> Vec<DateTime> fails { Error } {
+    if !std.text.eq_ignore_ascii_case(event.name, "VEVENT") { fail recurrence_error("expected VEVENT") }
+    if !valid_day(first) || !valid_day(last) || last < first { fail recurrence_error("invalid occurrence window") }
+    let (start, rule) = series(event)?
+    let include: Vec<Stamp> = []
+    let exclude: Vec<Stamp> = []
+    for p in event.properties {
+        let remaining = MAX_DATES - include.len() - exclude.len()
+        if std.text.eq_ignore_ascii_case(p.name, "RDATE") {
+            date_list(p, start, remaining, mut include)?
+        } else if std.text.eq_ignore_ascii_case(p.name, "EXDATE") {
+            date_list(p, start, remaining, mut exclude)?
+        }
+    }
+    if rule is .Some(r) {
+        expand(r, start, first, last, mut include)?
+    } else { include.push(start) }
+    // Exclusions win even over DTSTART, and do not replenish COUNT.
+    include.sort()
+    exclude.sort()
+    let out: Vec<DateTime> = []
+    for i in 0..include.len() {
+        let t = include[i]
+        if t.date < first || t.date > last || (i > 0 && t == include[i - 1]) { continue }
+        if (try exclude.binary_search(t)) is .Ok(_) { continue }
+        if t.clock == "" { out.push(.Date(t.date)) }
+        else if t.utc { out.push(.Utc(t.date, t.clock.clone())) }
+        else { out.push(.Floating(t.date, t.clock.clone())) }
+    }
+    out
+}
+
+priv fn recurrence_error(reason: str) -> Error { Error { line: 0, reason: reason.clone() } }
+
+priv fn valid_day(d: std.time.Date) -> bool {
+    d.year >= 1 && d.year <= 9999 && d.day <= std.time.days_in_month(d.year, d.month)
+}
+
+// Find the master and rule independently of content-line order. Do not copy the
+// component (which may contain attachments or child components) to expand it.
+priv fn series(event: Component) -> (Stamp, Option<Rule>) fails { Error } {
+    let start: Option<Stamp> = .None
+    let rule: Option<u64> = .None
+    for i in 0..event.properties.len() {
+        let p = event.properties[i]
+        if std.text.eq_ignore_ascii_case(p.name, "DTSTART") {
+            if start.is_some() { fail recurrence_error("multiple DTSTART properties") }
+            start = .Some(stamp(p.value, date_only(p)?)?)
+        } else if std.text.eq_ignore_ascii_case(p.name, "RRULE") {
+            if rule.is_some() { fail recurrence_error("multiple RRULE properties") }
+            if value_type(p, "RECUR")? != "RECUR" { fail recurrence_error("expected RECUR for RRULE") }
+            rule = .Some(i)
+        } else if std.text.eq_ignore_ascii_case(p.name, "EXRULE") || std.text.eq_ignore_ascii_case(p.name, "RECURRENCE-ID") {
+            fail recurrence_error("EXRULE and detached overrides are not supported")
+        }
+    }
+    let .Some(s) = start else { fail recurrence_error("missing DTSTART") }
+    if rule is .Some(i) { return (s.clone(), .Some(parse_rule(event.properties[i].value, s)?)) }
+    (s.clone(), .None)
+}
+
+priv fn value_type(p: Property, fallback: str) -> str fails { Error } {
+    let value: Option<str> = .None
+    for param in p.params {
+        if std.text.eq_ignore_ascii_case(param.name, "TZID") { fail recurrence_error("cannot expand TZID without timezone rules") }
+        if std.text.eq_ignore_ascii_case(param.name, "VALUE") {
+            if value.is_some() || param.values.len() != 1 { fail recurrence_error("expected a single VALUE parameter") }
+            if param.values[0].len() > 9 { fail recurrence_error("unsupported VALUE type") }
+            value = .Some(std.text.ascii_upper_str(param.values[0]))
+        }
+    }
+    value ?? fallback.clone()
+}
+
+priv fn date_only(p: Property) -> bool fails { Error } {
+    let kind = value_type(p, "DATE-TIME")?
+    if kind != "DATE" && kind != "DATE-TIME" { fail recurrence_error("expected DATE or DATE-TIME") }
+    kind == "DATE"
+}
+
+priv fn stamp(value: str, all_day: bool) -> Stamp fails { Error } {
+    if value.len() > 16 { fail recurrence_error("invalid recurrence date") }
+    let p = Property { name: "", params: [], value: value.clone() }
+    if all_day { p.params.push(Parameter { name: "VALUE", values: ["DATE"] }) }
+    let t = match p.date_time()? {
+        .Date(d) => Stamp { date: d, clock: "", utc: false }
+        .Floating(d, clock) => Stamp { date: d, clock: clock.clone(), utc: false }
+        .Utc(d, clock) => Stamp { date: d, clock: clock.clone(), utc: true }
+        .Zoned(_, _, _) => fail recurrence_error("unsupported timezone")
+    }
+    if !valid_day(t.date) || t.clock.ends_with("60") { fail recurrence_error("unsupported year or leap second") }
+    t
+}
+
+priv fn date_list(p: Property, start: Stamp, remaining: u64, mut out: Vec<Stamp>) fails { Error } {
+    let all_day = date_only(p)?
+    if all_day != (start.clock == "") { fail recurrence_error("date type differs from DTSTART") }
+    // At most 16 bytes plus a separator per date. Bound the split itself too.
+    if p.value.len() > 17 * remaining { fail recurrence_error("date list too long") }
+    let values = p.value.split(",")
+    if values.len() > remaining { fail recurrence_error("too many RDATE and EXDATE values") }
+    for value in values {
+        let t = stamp(value, all_day)?
+        if t.utc != start.utc { fail recurrence_error("time form differs from DTSTART") }
+        out.push(t)
+    }
+}
